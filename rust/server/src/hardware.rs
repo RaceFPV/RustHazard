@@ -45,6 +45,9 @@ pub struct HardwareInterface {
     /// set after a port reopen: next lap read syncs the lap counter
     /// without recording a pass (rh_lap_check_pending)
     pub lap_check_pending: Vec<bool>,
+    /// last serial reopen_count seen per node (node.rh_restored_count):
+    /// a change means the board restarted and its settings must be restored
+    restored_count: Vec<u32>,
 }
 
 /// consecutive failed update passes before attempting a port reopen
@@ -149,6 +152,7 @@ impl HardwareInterface {
             cur_exit_at: Vec::new(),
             read_fail_streak: Vec::new(),
             lap_check_pending: Vec::new(),
+            restored_count: Vec::new(),
         }
     }
 
@@ -184,6 +188,7 @@ impl HardwareInterface {
         self.read_fail_streak = vec![0; n];
         self.lap_check_pending = vec![false; n];
         self.restore_pending = vec![false; n];
+        self.restored_count = vec![0; n];
         self.usb_ids = self.nodes.iter().map(|nd| usb_identity(&nd.port)).collect();
     }
 
@@ -264,6 +269,15 @@ impl HardwareInterface {
 
             if node.scan_hold() {
                 continue; // in use by band scanner (no polling)
+            }
+
+            // serial reopen_count changed: the board restarted (a module reboot
+            // marks it via set_restarted), so restore its node settings once it
+            // answers again (_check_restore_node_settings)
+            if self.restored_count.get(idx).copied().unwrap_or(0) != node.reopen_count() {
+                self.restored_count[idx] = node.reopen_count();
+                self.lap_check_pending[idx] = true;
+                self.restore_pending[idx] = true;
             }
 
             // A port was just reopened.  Do not write anything until the
@@ -438,6 +452,7 @@ impl HardwareInterface {
             self.read_fail_streak.push(0);
             self.lap_check_pending.push(false);
             self.restore_pending.push(false);
+            self.restored_count.push(0);
             self.port_names.push(node.port.clone());
             self.usb_ids.push(usb_identity(&node.port));
             let arc = Arc::new(node);

@@ -60,6 +60,14 @@ const DOWNLOAD_UA: &str =
 
 /// firmware packages for ESP32 nodes, by node processor-type prefix
 const NODE_ESP32_FW_PATHNAMES: [(&str, &str); 1] = [("Widscan58", "firmware/widscan58_esp32c5.zip")];
+/// Widscan58 settings values applied to the node after flashing, if this file
+/// is at the location of the package (esp32flasher.FW_DEFAULTS_NAME_WIDSCAN58)
+pub const FW_DEFAULTS_NAME_WIDSCAN58: &str = "widscan58_esp32c5_defaults.json";
+/// esp32flasher.FW_SETTINGS_WAIT_SECS: time to wait for the node firmware to
+/// answer before applying settings after flashing
+const FW_SETTINGS_WAIT_SECS: f64 = 15.0;
+/// esp32flasher.FW_SETTINGS_RETRY_SECS
+const FW_SETTINGS_RETRY_SECS: f64 = 0.5;
 /// FPVGate C5MK release package: .zip file with these parts (no manifest)
 const FPVGATE_PARTS: [(&str, u32); 4] = [
     ("bootloader.bin", 0x2000),
@@ -408,6 +416,271 @@ pub fn is_erase_src(src: &str) -> bool {
         Ok(data) => data.len() <= ERASE_SRC_MAX_SIZE,
         Err(_) => false,
     }
+}
+
+
+/// returns True if the given package is Widscan58 firmware (is_widscan58_package)
+pub fn is_widscan58_package(package: &FwPackage) -> bool {
+    package.name.to_lowercase().starts_with("widscan58")
+}
+
+/// returns True if given processor type is that of a node running Widscan58
+/// firmware (is_widscan58_proctype)
+pub fn is_widscan58_proctype(proctype_str: Option<&str>) -> bool {
+    proctype_str
+        .map(|p| p.to_lowercase().starts_with("widscan58"))
+        .unwrap_or(false)
+}
+
+/// returns the source (URL or local file) of the Widscan58 settings-defaults
+/// file at the location of the given package source (fw_defaults_src)
+pub fn fw_defaults_src(package_src: &str) -> String {
+    manifest_part_src(package_src.trim(), FW_DEFAULTS_NAME_WIDSCAN58)
+}
+
+/// reads and parses a settings-defaults .json file (URL or local file), returns
+/// the values dict; FwError::NotFound if not found (load_fw_defaults)
+pub fn load_fw_defaults(src_str: &str) -> Result<serde_json::Map<String, Value>, FwError> {
+    let data = load_package_data(src_str, false)?;
+    let values: Value = serde_json::from_slice(&data)
+        .map_err(|e| FwError::Other(format!("Invalid JSON data: {}", e)))?;
+    match values {
+        Value::Object(m) => Ok(m),
+        _ => Err(FwError::Other("JSON data is not an object".to_string())),
+    }
+}
+
+/// pathname of the Widscan58 settings-defaults file in the server's firmware
+/// directory (server.py getWidscan58DefaultsPathname)
+pub fn widscan58_defaults_pathname() -> String {
+    let dir = std::env::current_dir()
+        .map(|d| d.join("firmware"))
+        .unwrap_or_else(|_| std::path::PathBuf::from("firmware"));
+    dir.join(FW_DEFAULTS_NAME_WIDSCAN58)
+        .to_string_lossy()
+        .to_string()
+}
+
+/// esp32_fwupd._load_fw_defaults + the Widscan58 selection in _run_flash: when
+/// the package is Widscan58 firmware and the node is not already running
+/// Widscan58 firmware, the settings-defaults file at the location of the
+/// package is read (None if not found or not readable)
+fn flash_fw_defaults(
+    package: &FwPackage,
+    src_str: &str,
+    cur_proctype: Option<&str>,
+    log: &dyn Fn(&str),
+) -> Option<serde_json::Map<String, Value>> {
+    if !is_widscan58_package(package) {
+        return None;
+    }
+    if is_widscan58_proctype(cur_proctype) {
+        tracing::debug!("Node is running Widscan58 firmware; settings-defaults file not used");
+        return None;
+    }
+    let defaults_src = fw_defaults_src(package.fallback_src.as_deref().unwrap_or(src_str));
+    match load_fw_defaults(&defaults_src) {
+        Ok(values) => {
+            log(&format!("Node settings defaults read from: {}", defaults_src));
+            Some(values)
+        }
+        Err(FwError::NotFound(_)) => {
+            tracing::debug!("Node settings-defaults file not found: {}", defaults_src);
+            None
+        }
+        Err(e) => {
+            tracing::warn!(
+                "Unable to read node settings-defaults file '{}': {}",
+                defaults_src,
+                e
+            );
+            None
+        }
+    }
+}
+
+/// esp32_fwupd._apply_fw_defaults: applies the given settings values to the
+/// Widscan58 node at the given port and saves them on the node
+fn apply_flash_fw_defaults(
+    port_str: &str,
+    values: &serde_json::Map<String, Value>,
+    log: &dyn Fn(&str),
+) {
+    let applied: serde_json::Map<String, Value> = crate::node_modules::WIDSCAN58_SETTINGS_KEYS
+        .iter()
+        .filter_map(|k| values.get(*k).map(|v| (k.to_string(), v.clone())))
+        .collect();
+    let commands_fn = |config: &serde_json::Map<String, Value>| {
+        crate::node_modules::widscan58_config_settings_commands(config, values)
+    };
+    if apply_fw_settings(port_str, &commands_fn, log, FW_SETTINGS_WAIT_SECS) {
+        log(&format!(
+            "Node settings applied and saved: {}",
+            Value::Object(applied)
+        ));
+    } else {
+        tracing::warn!(
+            "Node settings defaults not applied to node on port '{}'",
+            port_str
+        );
+    }
+}
+
+/// minimal serial surface for the text-command helpers (a real port, or a
+/// fake in the unit tests)
+pub trait FwTextIo {
+    fn reset_input(&mut self);
+    fn write_line(&mut self, line: &str) -> bool;
+    fn read_some(&mut self, buf: &mut [u8]) -> usize;
+}
+
+/// adapter over an open serialport::SerialPort
+struct SerialTextIo<'a> {
+    sp: &'a mut Box<dyn serialport::SerialPort>,
+}
+
+impl FwTextIo for SerialTextIo<'_> {
+    fn reset_input(&mut self) {
+        let _ = self.sp.clear(serialport::ClearBuffer::Input);
+    }
+    fn write_line(&mut self, line: &str) -> bool {
+        self.sp.write_all(format!("{}\n", line).as_bytes()).is_ok() && self.sp.flush().is_ok()
+    }
+    fn read_some(&mut self, buf: &mut [u8]) -> usize {
+        let waiting = self.sp.bytes_to_read().unwrap_or(0) as usize;
+        let want = waiting.max(1).min(buf.len());
+        self.sp.read(&mut buf[..want]).unwrap_or(0)
+    }
+}
+
+/// esp32flasher._send_fw_text_command: sends a text command line to the node
+/// firmware at the given open serial port; returns the first received line
+/// (without its line ending) that starts with one of the given reply prefixes
+/// (other lines, such as boot-log output, are skipped), or None if no reply
+/// was received
+fn send_fw_text_command(
+    io: &mut dyn FwTextIo,
+    line_str: &str,
+    reply_prefixes: &[&str],
+    timeout_secs: f64,
+) -> Option<String> {
+    io.reset_input();
+    if !io.write_line(line_str) {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs.max(0.0));
+    let mut data: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 256];
+    while Instant::now() < deadline {
+        let n = io.read_some(&mut buf);
+        data.extend_from_slice(&buf[..n]);
+        while let Some(end_pos) = data.iter().position(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(&data[..end_pos])
+                .trim_end_matches('\r')
+                .to_string();
+            data.drain(..=end_pos);
+            if reply_prefixes.iter().any(|p| line.starts_with(p)) {
+                return Some(line);
+            }
+        }
+    }
+    None
+}
+
+/// esp32flasher.apply_fw_settings (the I/O part): reads the node firmware
+/// configuration ('CONFIG?') and sends the commands returned by 'commands_fn'
+/// followed by 'CONFIG SAVE'; returns True if successful
+fn apply_fw_settings_io(
+    io: &mut dyn FwTextIo,
+    commands_fn: &dyn Fn(&serde_json::Map<String, Value>) -> Result<Vec<String>, String>,
+    output_fn: &dyn Fn(&str),
+    reply_secs: f64,
+) -> bool {
+    let reply = match send_fw_text_command(io, "CONFIG?", &["CONFIG {", "OK", "ERR"], reply_secs) {
+        Some(r) => r,
+        None => {
+            output_fn("Unexpected reply to 'CONFIG?' command: None");
+            return false;
+        }
+    };
+    if !reply.starts_with("CONFIG {") {
+        output_fn(&format!("Unexpected reply to 'CONFIG?' command: {}", reply));
+        return false;
+    }
+    let config = match serde_json::from_str::<Value>(&reply["CONFIG ".len()..]) {
+        Ok(Value::Object(m)) => m,
+        Ok(_) => {
+            output_fn("Error applying settings: JSON data is not an object");
+            return false;
+        }
+        Err(e) => {
+            output_fn(&format!("Error applying settings: {}", e));
+            return false;
+        }
+    };
+    let mut cmds = match commands_fn(&config) {
+        Ok(c) => c,
+        Err(e) => {
+            output_fn(&format!("Error applying settings: {}", e));
+            return false;
+        }
+    };
+    cmds.push("CONFIG SAVE".to_string());
+    for cmd in cmds {
+        let reply = send_fw_text_command(io, &cmd, &["OK", "ERR"], reply_secs);
+        if reply.as_deref() != Some("OK") {
+            output_fn(&format!(
+                "Error from '{}' command: {}",
+                cmd,
+                reply.as_deref().unwrap_or("no reply")
+            ));
+            return false;
+        }
+    }
+    true
+}
+
+/// esp32flasher.wait_node_firmware_answers: returns True if the node firmware
+/// at the given port answers a text command within the given time, retrying
+/// while the port cannot be opened (as while a USB port reappears after a reset)
+pub fn wait_node_firmware_answers(port_str: &str, wait_secs: f64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs_f64(wait_secs.max(0.0));
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
+        if remaining <= 0.0 {
+            return false;
+        }
+        if node_firmware_answers(port_str, remaining) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_secs_f64(FW_SETTINGS_RETRY_SECS));
+    }
+}
+
+/// esp32flasher.apply_fw_settings: applies settings to the Widscan58 node
+/// firmware at the given port and saves them to its persistent memory: waits
+/// for the firmware to answer, reads its configuration ('CONFIG?'), and sends
+/// the commands returned by 'commands_fn' followed by 'CONFIG SAVE'; returns
+/// True if successful
+pub fn apply_fw_settings(
+    port_str: &str,
+    commands_fn: &dyn Fn(&serde_json::Map<String, Value>) -> Result<Vec<String>, String>,
+    output_fn: &dyn Fn(&str),
+    wait_secs: f64,
+) -> bool {
+    if !wait_node_firmware_answers(port_str, wait_secs) {
+        output_fn("Node firmware is not answering");
+        return false;
+    }
+    let mut sp = match open_text_port(port_str) {
+        Ok(sp) => sp,
+        Err(e) => {
+            output_fn(&format!("Error applying settings: {}", e));
+            return false;
+        }
+    };
+    let mut io = SerialTextIo { sp: &mut sp };
+    apply_fw_settings_io(&mut io, commands_fn, output_fn, FW_TEXT_REPLY_SECS)
 }
 
 /// firmware package: .zip file with 'manifest.json' (ESP Web Tools format) and
@@ -1847,7 +2120,7 @@ pub fn set_configured_serial_ports(state: &SharedState, ports: &[String]) {
 }
 
 enum Prepared {
-    Flash(FwPackage),
+    Flash(FwPackage, Option<serde_json::Map<String, Value>>),
     Erase,
 }
 
@@ -1946,6 +2219,7 @@ pub fn run_update(state: &SharedState, src: &str, install_flag: bool) {
             src
         );
         let src_owned = src.to_string();
+        let cur_proctype = current_version_type(state).1;
         let prepare = move |log: &dyn Fn(&str)| -> Result<Prepared, String> {
             let package = load_package(&src_owned, None).map_err(|e| e.to_string())?;
             if let Some(fallback) = &package.fallback_src {
@@ -1955,15 +2229,24 @@ pub fn run_update(state: &SharedState, src: &str, install_flag: bool) {
                 ));
             }
             log(&format!("Firmware package: {}", package.summary_str()));
-            Ok(Prepared::Flash(package))
+            // Widscan58 firmware: read the settings-defaults file at the
+            // package's location, to apply after flashing
+            let fw_defaults = flash_fw_defaults(&package, &src_owned, cur_proctype.as_deref(), log);
+            Ok(Prepared::Flash(package, fw_defaults))
         };
         let action = |port: &str, prepared: &Prepared, log: &dyn Fn(&str)| -> Result<bool, String> {
-            let Prepared::Flash(package) = prepared else {
+            let Prepared::Flash(package, fw_defaults) = prepared else {
                 return Ok(false);
             };
             let python = runtime_python(state).ok_or("The 'esptool' package is not installed")?;
             let fw_cmd_flag = is_bootloader_cmd_node(state);
-            Ok(flash_package(&python, port, package, log, fw_cmd_flag))
+            if !flash_package(&python, port, package, log, fw_cmd_flag) {
+                return Ok(false);
+            }
+            if let Some(values) = fw_defaults {
+                apply_flash_fw_defaults(port, values, log);
+            }
+            Ok(true)
         };
         run_esptool_action(
             state,
@@ -2384,5 +2667,183 @@ mod tests {
         assert!(!is_module_port("/dev/rh-not-a-port-xyz"));
         assert!(!has_esp32_rom_output("/dev/rh-not-a-port-xyz", 0.0));
         assert!(port_access_denied_msg("/dev/rh-not-a-port-xyz").is_none());
+    }
+
+    #[test]
+    fn fw_defaults_src_and_load_fw_defaults() {
+        // (esp32flasher.is_widscan58_package / fw_defaults_src / load_fw_defaults)
+        assert!(is_widscan58_package(&FwPackage {
+            name: "Widscan58".to_string(),
+            ..Default::default()
+        }));
+        assert!(!is_widscan58_package(&FwPackage {
+            name: "fpvgate_c5mk".to_string(),
+            ..Default::default()
+        }));
+        assert_eq!(
+            fw_defaults_src("https://example.com/fw/widscan58_esp32c5.zip"),
+            "https://example.com/fw/widscan58_esp32c5_defaults.json"
+        );
+        let dir = std::env::temp_dir().join(format!("rh_fwdef_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_src = dir.join("widscan58_esp32c5.zip");
+        let defaults_src = fw_defaults_src(&zip_src.to_string_lossy());
+        assert_eq!(
+            defaults_src,
+            dir.join("widscan58_esp32c5_defaults.json")
+                .to_string_lossy()
+                .to_string()
+        );
+        assert!(matches!(load_fw_defaults(&defaults_src), Err(FwError::NotFound(_))));
+        std::fs::write(&defaults_src, b"{\"gain\": 35, \"metrics\": \"RSSI\"}").unwrap();
+        let values = load_fw_defaults(&defaults_src).unwrap();
+        assert_eq!(values.get("gain"), Some(&json!(35)));
+        assert_eq!(values.get("metrics"), Some(&json!("RSSI")));
+        for bad in [&b"{\"gain\": 35,"[..], &b"[35]"[..]] {
+            std::fs::write(&defaults_src, bad).unwrap();
+            assert!(
+                load_fw_defaults(&defaults_src).is_err(),
+                "expected an error for {}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct FakeIo {
+        replies: std::collections::HashMap<String, Vec<u8>>,
+        written: Vec<String>,
+        pending: Vec<u8>,
+    }
+
+    impl FwTextIo for FakeIo {
+        fn reset_input(&mut self) {
+            self.pending.clear();
+        }
+        fn write_line(&mut self, line: &str) -> bool {
+            let key = format!("{}\n", line);
+            self.written.push(key.clone());
+            if let Some(reply) = self.replies.get(&key) {
+                self.pending.extend_from_slice(reply);
+            }
+            true
+        }
+        fn read_some(&mut self, buf: &mut [u8]) -> usize {
+            let n = buf.len().min(self.pending.len());
+            buf[..n].copy_from_slice(&self.pending[..n]);
+            self.pending.drain(..n);
+            n
+        }
+    }
+
+    #[test]
+    fn apply_fw_settings_io_skips_boot_log_and_saves() {
+        use std::cell::RefCell;
+        let reply = b"load:0x408556b0,len:0x668\r\nCONFIG {\"protocol\": \"RH\", \"gain_mode\": \"MANUAL\", \"gain\": 45, \"gain_max\": 83}\r\n";
+        let mut io = FakeIo {
+            replies: std::collections::HashMap::from([
+                ("CONFIG?\n".to_string(), reply.to_vec()),
+                ("GAIN MANUAL 35\n".to_string(), b"OK\n".to_vec()),
+                ("CONFIG SAVE\n".to_string(), b"OK\n".to_vec()),
+            ]),
+            written: Vec::new(),
+            pending: Vec::new(),
+        };
+        let seen = RefCell::new(Vec::new());
+        let commands_fn = |config: &serde_json::Map<String, Value>| -> Result<Vec<String>, String> {
+            seen.borrow_mut().push(config.get("gain").cloned());
+            Ok(vec!["GAIN MANUAL 35".to_string()])
+        };
+        let shown = RefCell::new(Vec::new());
+        let out = |m: &str| shown.borrow_mut().push(m.to_string());
+        assert!(apply_fw_settings_io(&mut io, &commands_fn, &out, 0.05));
+        assert_eq!(
+            io.written,
+            vec!["CONFIG?\n", "GAIN MANUAL 35\n", "CONFIG SAVE\n"]
+        );
+        assert_eq!(seen.borrow()[0], Some(json!(45)));
+
+        // an ERR reply stops the sequence and is reported
+        let mut io2 = FakeIo {
+            replies: std::collections::HashMap::from([
+                ("CONFIG?\n".to_string(), reply.to_vec()),
+                ("GAIN MANUAL 35\n".to_string(), b"ERR gain\n".to_vec()),
+            ]),
+            written: Vec::new(),
+            pending: Vec::new(),
+        };
+        let shown2 = RefCell::new(Vec::new());
+        let out2 = |m: &str| shown2.borrow_mut().push(m.to_string());
+        assert!(!apply_fw_settings_io(&mut io2, &commands_fn, &out2, 0.05));
+        assert_eq!(
+            shown2.borrow().clone(),
+            vec!["Error from 'GAIN MANUAL 35' command: ERR gain"]
+        );
+        assert_eq!(io2.written, vec!["CONFIG?\n", "GAIN MANUAL 35\n"]);
+
+        // an error from commands_fn is reported
+        let mut io3 = FakeIo {
+            replies: std::collections::HashMap::from([("CONFIG?\n".to_string(), reply.to_vec())]),
+            written: Vec::new(),
+            pending: Vec::new(),
+        };
+        let bad_fn =
+            |_c: &serde_json::Map<String, Value>| -> Result<Vec<String>, String> {
+                Err("boom".to_string())
+            };
+        let shown3 = RefCell::new(Vec::new());
+        let out3 = |m: &str| shown3.borrow_mut().push(m.to_string());
+        assert!(!apply_fw_settings_io(&mut io3, &bad_fn, &out3, 0.05));
+        assert!(shown3
+            .borrow()
+            .first()
+            .map(|m| m.starts_with("Error applying settings"))
+            .unwrap_or(false));
+    }
+
+    #[test]
+    fn wait_node_firmware_answers_gives_up_on_a_missing_port() {
+        let started = Instant::now();
+        assert!(!wait_node_firmware_answers("/dev/rh-no-such-port", 0.2));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn flash_fw_defaults_only_for_widscan58_packages_on_other_firmware() {
+        use std::cell::RefCell;
+        let dir = std::env::temp_dir().join(format!("rh_fwdef_sel_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_src = dir.join("widscan58_esp32c5.zip");
+        let defaults_src = fw_defaults_src(&zip_src.to_string_lossy());
+        std::fs::write(&defaults_src, b"{\"gain\": 35, \"metrics\": \"RSSI\"}").unwrap();
+        let zip_str = zip_src.to_string_lossy().to_string();
+        let pkg = FwPackage {
+            name: "Widscan58 0.9.2".to_string(),
+            ..Default::default()
+        };
+        let shown = RefCell::new(Vec::new());
+        let log = |m: &str| shown.borrow_mut().push(m.to_string());
+        let values = flash_fw_defaults(&pkg, &zip_str, None, &log).expect("defaults loaded");
+        assert_eq!(values.get("gain"), Some(&json!(35)));
+        assert!(shown
+            .borrow()
+            .iter()
+            .any(|m| m.starts_with("Node settings defaults read from: ")));
+        // already running Widscan58 firmware: defaults not used
+        assert!(flash_fw_defaults(&pkg, &zip_str, Some("Widscan58 c5"), &log).is_none());
+        // a non-Widscan58 package: nothing
+        let other = FwPackage {
+            name: "fpvgate_c5mk".to_string(),
+            ..Default::default()
+        };
+        assert!(flash_fw_defaults(&other, &zip_str, None, &log).is_none());
+        // missing defaults file: None
+        let empty = dir.join("other");
+        std::fs::create_dir_all(&empty).unwrap();
+        let missing_src = empty.join("widscan58_esp32c5.zip").to_string_lossy().to_string();
+        assert!(flash_fw_defaults(&pkg, &missing_src, None, &log).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

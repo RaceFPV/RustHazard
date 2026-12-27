@@ -4405,7 +4405,214 @@ fn do_s32_bpill_update(state: &SharedState, src: &str) {
 /// Firmware-update flow socket events (server.py on_list_serial_ports /
 /// on_get_serial_port_status / on_select_fwupd_port / on_setup_esp32_fwupd_port /
 /// check_bpillfw_file / do_bpillfw_update).
+fn json_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().map(|f| f != 0.0).unwrap_or(true),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
 fn register_fwupd_handlers(socket: SocketRef, _state: SharedState) {
+    // util/node_modules.py + server.py on_get_node_module/on_set_node_module/
+    // on_load_node_module_defaults/on_reboot_node_module
+    socket.on(
+        "get_node_module",
+        move |sock: SocketRef, ack: AckSender, data: TryData<Value>, s: State<SharedState>| async move {
+            let state = s.0.clone();
+            if !socket_authed(&sock, &state) {
+                return;
+            }
+            let value = data.0.unwrap_or(Value::Null);
+            let port = value
+                .get("port")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let reply = tokio::task::spawn_blocking(move || {
+                let port_str = port.clone().unwrap_or_else(|| "None".to_string());
+                let Some(module) = crate::node_modules::interface_module(&state, port.as_deref()) else {
+                    return json!({"ok": false,
+                                 "error": format!("No node module found on serial port {}", port_str)});
+                };
+                match module.read() {
+                    Ok(mut result) => {
+                        let widscan = module.kind == crate::node_modules::ModuleKind::Widscan58;
+                        result["ok"] = json!(true);
+                        result["race_ready"] =
+                            json!(state.race.lock().unwrap().race_status == RACE_STATUS_READY);
+                        result["defaults_available"] = json!(widscan
+                            && std::path::Path::new(&crate::fwupd::widscan58_defaults_pathname())
+                                .is_file());
+                        result["reboot_available"] = json!(widscan);
+                        result
+                    }
+                    Err(ex) => {
+                        tracing::info!("Unable to read node module on port '{}': {}", port_str, ex);
+                        json!({"ok": false, "error": ex})
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| json!({"ok": false, "error": "node module read failed"}));
+            let _ = ack.send(&reply);
+        },
+    );
+
+    socket.on(
+        "set_node_module",
+        move |sock: SocketRef, ack: AckSender, data: TryData<Value>, s: State<SharedState>| async move {
+            let state = s.0.clone();
+            if !socket_authed(&sock, &state) {
+                return;
+            }
+            let value = data.0.unwrap_or(Value::Null);
+            let reply = tokio::task::spawn_blocking(move || {
+                if state.race.lock().unwrap().race_status != RACE_STATUS_READY {
+                    return json!({"ok": false, "rejected": "race"});
+                }
+                let port = value
+                    .get("port")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let port_str = port.clone().unwrap_or_else(|| "None".to_string());
+                let Some(module) = crate::node_modules::interface_module(&state, port.as_deref()) else {
+                    return json!({"ok": false,
+                                 "errors": [format!("No node module found on serial port {}", port_str)]});
+                };
+                let settings = value.get("settings").and_then(|v| v.as_object());
+                let save = value.get("save").map(json_truthy).unwrap_or(false);
+                let errors = module.apply(settings, save);
+                if !errors.is_empty() {
+                    tracing::warn!(
+                        "Unable to update node module on port '{}': {}",
+                        port_str,
+                        errors.join("; ")
+                    );
+                    return json!({"ok": false, "errors": errors});
+                }
+                tracing::info!(
+                    "Node module on port '{}' updated{}",
+                    port_str,
+                    if save { " and saved" } else { "" }
+                );
+                json!({"ok": true})
+            })
+            .await
+            .unwrap_or_else(|_| json!({"ok": false, "errors": ["node module update failed"]}));
+            let _ = ack.send(&reply);
+        },
+    );
+
+    socket.on(
+        "load_node_module_defaults",
+        move |sock: SocketRef, ack: AckSender, data: TryData<Value>, s: State<SharedState>| async move {
+            let state = s.0.clone();
+            if !socket_authed(&sock, &state) {
+                return;
+            }
+            let value = data.0.unwrap_or(Value::Null);
+            let reply = tokio::task::spawn_blocking(move || {
+                if state.race.lock().unwrap().race_status != RACE_STATUS_READY {
+                    return json!({"ok": false, "rejected": "race"});
+                }
+                let port = value
+                    .get("port")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let port_str = port.clone().unwrap_or_else(|| "None".to_string());
+                let no_module = json!({"ok": false,
+                    "errors": [format!("No node module found on serial port {}", port_str)]});
+                let Some(module) = crate::node_modules::interface_module(&state, port.as_deref()) else {
+                    return no_module;
+                };
+                if module.kind != crate::node_modules::ModuleKind::Widscan58 {
+                    return no_module;
+                }
+                let defaults_path = crate::fwupd::widscan58_defaults_pathname();
+                let values = match crate::fwupd::load_fw_defaults(&defaults_path) {
+                    Ok(v) => v,
+                    Err(ex) => {
+                        tracing::warn!(
+                            "Unable to read node settings-defaults file '{}': {}",
+                            defaults_path,
+                            ex
+                        );
+                        return json!({"ok": false, "errors": [ex.to_string()]});
+                    }
+                };
+                let errors = module.apply(Some(&values), false);
+                if !errors.is_empty() {
+                    tracing::warn!(
+                        "Unable to load defaults to node module on port '{}': {}",
+                        port_str,
+                        errors.join("; ")
+                    );
+                    return json!({"ok": false, "errors": errors});
+                }
+                let loaded: serde_json::Map<String, Value> =
+                    crate::node_modules::WIDSCAN58_SETTINGS_KEYS
+                        .iter()
+                        .filter_map(|k| values.get(*k).map(|v| (k.to_string(), v.clone())))
+                        .collect();
+                tracing::info!(
+                    "Node module on port '{}' loaded with defaults: {}",
+                    port_str,
+                    serde_json::Value::Object(loaded)
+                );
+                json!({"ok": true})
+            })
+            .await
+            .unwrap_or_else(|_| json!({"ok": false, "errors": ["node module defaults failed"]}));
+            let _ = ack.send(&reply);
+        },
+    );
+
+    socket.on(
+        "reboot_node_module",
+        move |sock: SocketRef, ack: AckSender, data: TryData<Value>, s: State<SharedState>| async move {
+            let state = s.0.clone();
+            if !socket_authed(&sock, &state) {
+                return;
+            }
+            let value = data.0.unwrap_or(Value::Null);
+            let reply = tokio::task::spawn_blocking(move || {
+                if state.race.lock().unwrap().race_status != RACE_STATUS_READY {
+                    return json!({"ok": false, "rejected": "race"});
+                }
+                let port = value
+                    .get("port")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let port_str = port.clone().unwrap_or_else(|| "None".to_string());
+                let no_module = json!({"ok": false,
+                    "errors": [format!("No node module found on serial port {}", port_str)]});
+                let Some(module) = crate::node_modules::interface_module(&state, port.as_deref()) else {
+                    return no_module;
+                };
+                if module.kind != crate::node_modules::ModuleKind::Widscan58 {
+                    return no_module;
+                }
+                let errors = module.reboot();
+                if !errors.is_empty() {
+                    tracing::warn!(
+                        "Unable to reboot node module on port '{}': {}",
+                        port_str,
+                        errors.join("; ")
+                    );
+                    return json!({"ok": false, "errors": errors});
+                }
+                tracing::info!("Node module on port '{}' rebooted", port_str);
+                json!({"ok": true})
+            })
+            .await
+            .unwrap_or_else(|_| json!({"ok": false, "errors": ["node module reboot failed"]}));
+            let _ = ack.send(&reply);
+        },
+    );
+
     socket.on(
         "list_serial_ports",
         move |sock: SocketRef, ack: AckSender, s: State<SharedState>| async move {

@@ -24,6 +24,7 @@ mod fwupdate;
 mod fwupd;
 mod led;
 mod mock;
+mod node_modules;
 mod vrx;
 mod pages;
 mod pluginrpc;

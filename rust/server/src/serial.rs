@@ -34,6 +34,15 @@ pub const READ_FW_BUILDDATE: u8 = 0x3E;
 pub const READ_FW_BUILDTIME: u8 = 0x3F;
 pub const READ_FW_PROCTYPE: u8 = 0x40;
 
+/// serial_node.TEXT_COMMAND_TIMEOUT_SECS: limit for the reply to a text command
+/// sent to a node module
+pub const TEXT_COMMAND_TIMEOUT_SECS: f64 = 1.0;
+/// serial_node.TEXT_REPLY_MAX_BYTES: limit for the length of a text-command reply
+pub const TEXT_REPLY_MAX_BYTES: usize = 8192;
+/// serial_node.BOOTLOADER_CHILL_TIME: delay for USB to switch from bootloader
+/// to serial mode
+pub const BOOTLOADER_CHILL_TIME: f64 = 2.0;
+
 #[allow(dead_code)]
 /// Node API 36+: does the RX module hold the frequency we just wrote?
 pub const TEST_RX_REGISTER: u8 = 0x04;
@@ -261,6 +270,8 @@ pub struct SerialNode {
     pub feat_flags: u16,
     pub firmware_version: String,
     pub firmware_proctype: String,
+    /// firmware build date/time string (READ_FW_BUILDDATE/READ_FW_BUILDTIME)
+    pub firmware_timestamp: String,
     pub frequency: u16,
     pub enter_at_level: i64,
     pub exit_at_level: i64,
@@ -274,6 +285,9 @@ pub struct SerialNode {
     /// incremented each time the port is reopened (serial_node.rh_reopen_count):
     /// the band scanner re-checks the module's scanner modes after a reopen
     reopen_count: std::sync::atomic::AtomicU32,
+    /// monotonic time before which the port is not used (after a node restart
+    /// or reopen, serial_node.rh_ready_time)
+    ready_time: Arc<Mutex<f64>>,
 }
 
 impl Clone for SerialNode {
@@ -287,6 +301,7 @@ impl Clone for SerialNode {
             feat_flags: self.feat_flags,
             firmware_version: self.firmware_version.clone(),
             firmware_proctype: self.firmware_proctype.clone(),
+            firmware_timestamp: self.firmware_timestamp.clone(),
             frequency: self.frequency,
             enter_at_level: self.enter_at_level,
             exit_at_level: self.exit_at_level,
@@ -301,6 +316,7 @@ impl Clone for SerialNode {
             reopen_count: std::sync::atomic::AtomicU32::new(
                 self.reopen_count.load(std::sync::atomic::Ordering::Relaxed),
             ),
+            ready_time: self.ready_time.clone(),
         }
     }
 }
@@ -489,6 +505,98 @@ impl SerialNode {
                 }
             }
         }
+    }
+
+    /// True when the port is usable: not held by the band scanner and past any
+    /// post-reopen/restart chill time (serial_node.port_available).
+    pub fn port_ready(&self) -> bool {
+        if self.scan_hold() {
+            return false;
+        }
+        crate::state::monotonic() >= *self.ready_time.lock().unwrap()
+    }
+
+    /// serial_node.send_text_command: sends a text command line (as accepted
+    /// between binary commands by node modules such as Widscan58) and returns
+    /// the reply line (without its line ending), or None if no reply was
+    /// received; if 'reply_match' is given, returns it once it is found
+    /// anywhere in the received data (as among binary data streamed by the
+    /// module), or None if not found.
+    pub fn send_text_command(
+        &self,
+        line_str: &str,
+        timeout_secs: Option<f64>,
+        reply_match: Option<&str>,
+    ) -> Option<String> {
+        let mut guard = self.serial.lock().unwrap();
+        if !self.port_ready() {
+            return None;
+        }
+        let Some(sp) = guard.as_mut() else {
+            return None;
+        };
+        let _ = sp.clear(serialport::ClearBuffer::Input);
+        if sp.write_all(format!("{}\n", line_str).as_bytes()).is_err() {
+            return None;
+        }
+        let _ = sp.flush();
+        let deadline =
+            crate::state::monotonic() + timeout_secs.unwrap_or(TEXT_COMMAND_TIMEOUT_SECS);
+        let mut reply_data: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 256];
+        while crate::state::monotonic() < deadline
+            && (reply_match.is_some() || reply_data.len() < TEXT_REPLY_MAX_BYTES)
+        {
+            let waiting = sp.bytes_to_read().unwrap_or(0) as usize;
+            let want = waiting.max(1).min(buf.len());
+            if let Ok(n) = sp.read(&mut buf[..want]) {
+                reply_data.extend_from_slice(&buf[..n]);
+            }
+            if let Some(rm) = reply_match {
+                if !rm.is_empty()
+                    && reply_data.windows(rm.len()).any(|w| w == rm.as_bytes())
+                {
+                    return Some(rm.to_string());
+                }
+                // keep only what may start a match
+                let keep = rm.len();
+                if reply_data.len() > keep {
+                    let cut = reply_data.len() - keep;
+                    reply_data.drain(..cut);
+                }
+                continue;
+            }
+            if let Some(pos) = reply_data.iter().position(|&b| b == b'\n') {
+                return Some(
+                    String::from_utf8_lossy(&reply_data[..pos])
+                        .trim_end_matches('\r')
+                        .to_string(),
+                );
+            }
+        }
+        tracing::debug!(
+            "No reply to text command '{}' on port {}",
+            line_str,
+            self.port
+        );
+        None
+    }
+
+    /// Marks the node processor on the serial port as restarted (as by a
+    /// reboot command): the port is not used for the given time, and then
+    /// the node settings are restored (as after a reconnect).
+    pub fn set_restarted_with(&self, ready_secs: f64) {
+        *self.ready_time.lock().unwrap() = crate::state::monotonic() + ready_secs;
+        self.reopen_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(holder) = &self.curnode_holder {
+            *holder.lock().unwrap() = -1; // current multi-node index unknown
+        }
+    }
+
+    /// serial_node.set_restarted (BOOTLOADER_CHILL_TIME delay)
+    pub fn set_restarted(&self) {
+        self.set_restarted_with(BOOTLOADER_CHILL_TIME);
     }
 
     /// Raw write for the scanner-mode protocols (serial_node.py raw_write).
@@ -705,6 +813,7 @@ pub fn discover_nodes(
                     feat_flags: 0,
                     firmware_version: String::new(),
                     firmware_proctype: String::new(),
+                    firmware_timestamp: String::new(),
                     frequency: 0,
                     enter_at_level: 0,
                     exit_at_level: 0,
@@ -713,6 +822,7 @@ pub fn discover_nodes(
                     loop_time: std::sync::atomic::AtomicU32::new(0),
                     scan_hold: std::sync::atomic::AtomicBool::new(false),
                     reopen_count: std::sync::atomic::AtomicU32::new(0),
+                    ready_time: Arc::new(Mutex::new(0.0)),
                 };
                 if let Some(ser) = node.serial.lock().unwrap().as_mut() {
                     let _ = ser.clear(serialport::ClearBuffer::Input);
@@ -750,6 +860,18 @@ pub fn discover_nodes(
                             base.firmware_proctype =
                                 String::from_utf8_lossy(&d).trim_end_matches('\0').to_string();
                         }
+                    }
+                    // read_firmware_timestamp: READ_FW_BUILDDATE + READ_FW_BUILDTIME
+                    if let Some(d) = base.read_block(READ_FW_BUILDDATE, 16) {
+                        let date = String::from_utf8_lossy(&d).trim_end_matches('\0').to_string();
+                        base.firmware_timestamp = match base.read_block(READ_FW_BUILDTIME, 16) {
+                            Some(t) => format!(
+                                "{} {}",
+                                date,
+                                String::from_utf8_lossy(&t).trim_end_matches('\0')
+                            ),
+                            None => date,
+                        };
                     }
                 }
                 if let Some(f) = base.read_frequency() {

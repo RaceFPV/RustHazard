@@ -209,6 +209,12 @@ pub fn page_context(path: &str, state: &crate::state::SharedState) -> serde_json
         "/run" | "/current" => json!({ "nodes": nodes }),
         "/advanced-settings" => json!({
             "mockSignals": crate::mock::signal_entries(),
+            // render_advanced_settings: nodeModules=[module.summary() for
+            // module in node_modules.find_node_modules(...)]
+            "nodeModules": crate::node_modules::interface_modules(state)
+                .iter()
+                .map(|m| m.summary())
+                .collect::<Vec<_>>(),
         }),
         "/format" => json!({
             "has_deleted_races": crate::db::with_db(state, |conn| {
