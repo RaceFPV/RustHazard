@@ -355,6 +355,49 @@ impl SocketClient {
         }
     }
 
+    /// True if an event with the given name is buffered (does not consume it).
+    pub fn has_event(&self, event: &str) -> bool {
+        let (lock, _) = &*self.shared;
+        lock.lock().unwrap().iter().any(|(name, _)| name == event)
+    }
+
+    /// Waits until both named events have been buffered (in any order) and
+    /// removes them, returning their payloads. Used where a handler emits two
+    /// events that may be queued in either order.
+    pub fn wait_for_both(
+        &self,
+        first: &str,
+        second: &str,
+        timeout: Duration,
+    ) -> (Value, Value) {
+        let (lock, cvar) = &*self.shared;
+        let deadline = Instant::now() + timeout;
+        let mut events = lock.lock().unwrap();
+        loop {
+            let first_pos = events.iter().position(|(name, _)| name == first);
+            let second_pos = events.iter().position(|(name, _)| name == second);
+            if let (Some(a), Some(b)) = (first_pos, second_pos) {
+                let first_value = events[a].1.clone();
+                let second_value = events[b].1.clone();
+                let (high, low) = if a > b { (a, b) } else { (b, a) };
+                events.remove(high);
+                events.remove(low);
+                return (first_value, second_value);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let received: Vec<String> =
+                    events.iter().map(|(name, _)| name.clone()).collect();
+                panic!(
+                    "Timed out waiting for both \"{}\" and \"{}\"; received: {:?}",
+                    first, second, received
+                );
+            }
+            let (guard, _) = cvar.wait_timeout(events, remaining).unwrap();
+            events = guard;
+        }
+    }
+
     /// HTTP GET returning parsed JSON.
     pub fn http_get_json(&self, path: &str) -> Value {
         http_get_json(&format!("{}{}", self.base_url, path)).expect("HTTP GET failed")

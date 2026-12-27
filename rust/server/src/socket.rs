@@ -486,6 +486,9 @@ fn handle_load_data(socket: &SocketRef, state: &SharedState, data: Data<Value>) 
                 let payload = payloads::build_min_lap(state);
                 let _ = socket.emit("min_lap", &payload);
             }
+            "backups_list" => {
+                emit_backups_list(socket, state);
+            }
             "enter_and_exit_at_levels" => {
                 let payload = db::with_db(state, payloads::build_enter_exit_levels);
                 let _ = socket.emit("enter_and_exit_at_levels", &payload);
@@ -3402,55 +3405,414 @@ fn register_export_import_handlers(socket: SocketRef, _state: SharedState) {
 
     socket.on("backup_database", move |sock: SocketRef, s: State<SharedState>| async move {
         let state = s.0.clone();
-            if !socket_authed(&sock, &state) { return; }
-        let result = (|| -> Option<String> {
-            let data_dir = &state.data_dir;
-            let bkp_dir = format!("{}/db_bkp", data_dir);
-            std::fs::create_dir_all(&bkp_dir).ok()?;
-            let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
-            let name = format!("db_bkp/database_{}.db", ts);
-            let src = format!("{}/database.db", data_dir);
-            std::fs::copy(&src, format!("{}/{}", data_dir, name)).ok()?;
-            Some(name)
-        })();
-        if result.is_some() {
-            broadcast(&state, "database_bkp_done", json!({}));
+        if !socket_authed(&sock, &state) { return; }
+        if let Some(bkp_name) = backup_db_file(&state) {
+            let bkp_path = std::path::Path::new(&state.data_dir)
+                .join("db_bkp")
+                .join(&bkp_name);
+            emit_database_bkp(&sock, &bkp_path);
+            emit_plugin_event(
+                &state,
+                "databaseBackup",
+                &json!({"file_name": bkp_name}),
+            );
         }
+        emit_backups_list(&sock, &state);
     });
 
-    // Python: on_delete_backup -> database_delete_done {file_name}
-    socket.on("delete_backup", move |sock: SocketRef, data: Data<Value>, s: State<SharedState>| async move {
-        let state = s.0.clone();
-        if !socket_authed(&sock, &state) { return; }
-        let Some(file_name) = data.0.get("file_name").and_then(|v| v.as_str()) else { return };
-        // never escape the backup directory
-        if file_name.contains('/') || file_name.contains("..") {
-            return;
-        }
-        let path = format!("{}/db_bkp/{}", state.data_dir, file_name);
-        match std::fs::remove_file(&path) {
-            Ok(()) => broadcast(&state, "database_delete_done", json!({"file_name": file_name})),
-            Err(err) => tracing::warn!("could not delete backup {}: {}", file_name, err),
-        }
-    });
+    // Python: on_download_database -> download_database
+    socket.on(
+        "download_database",
+        move |sock: SocketRef, data: TryData<Value>, s: State<SharedState>| async move {
+            let state = s.0.clone();
+            if !socket_authed(&sock, &state) { return; }
+            let data = data.0.unwrap_or(Value::Null);
+            if !data.is_object() {
+                return;
+            }
+            let Some(db_file) = data.get("event_file").and_then(|v| v.as_str()) else { return; };
+            if db_file.is_empty() || db_file == "-" {
+                return;
+            }
+            let Some(bkp_path) = get_db_bkp_file_path(&state.data_dir, db_file) else { return; };
+            emit_database_bkp(&sock, &bkp_path);
+        },
+    );
+
+    // Python: on_restore_database (socket event 'restore_database')
+    socket.on(
+        "restore_database",
+        move |sock: SocketRef, data: TryData<Value>, s: State<SharedState>| async move {
+            let state = s.0.clone();
+            if !socket_authed(&sock, &state) { return; }
+            let data = data.0.unwrap_or(Value::Null);
+            let mut success: Option<bool> = None;
+            if data.get("backup_file").is_some() {
+                let backup_file = data.get("backup_file").and_then(|v| v.as_str()).unwrap_or("");
+                let backup_path = get_db_bkp_file_path(&state.data_dir, backup_file);
+                if let Some(backup_path) = backup_path.as_ref().filter(|path| path.exists()) {
+                    tracing::info!("Found {}: starting restoration...", backup_file);
+                    success = Some(restore_database_file(&state, backup_path));
+                    emit_plugin_event(
+                        &state,
+                        "databaseRestore",
+                        &json!({"file_name": backup_file}),
+                    );
+                    broadcast(&state, "database_restore_done", json!({}));
+                } else {
+                    tracing::warn!("Unable to restore {}: File does not exist", backup_file);
+                    success = Some(false);
+                }
+            }
+            if success == Some(false) {
+                let message = format!(
+                    "Database recovery failed for: {}",
+                    data.get("backup_file").and_then(|v| v.as_str()).unwrap_or("")
+                );
+                // Python: emit_priority_message(..., nobroadcast=True) — the
+                // requesting socket only, without the LED/actions hooks.
+                let _ = sock.emit(
+                    "priority_message",
+                    &json!({"message": message, "interrupt": false}),
+                );
+            }
+        },
+    );
+
+    // Python: on_delete_database_file (socket event 'delete_database')
+    socket.on(
+        "delete_database",
+        move |sock: SocketRef, data: TryData<Value>, s: State<SharedState>| async move {
+            let state = s.0.clone();
+            if !socket_authed(&sock, &state) { return; }
+            let data = data.0.unwrap_or(Value::Null);
+            if data.get("backup_file").is_none() {
+                return;
+            }
+            let backup_file = data.get("backup_file").and_then(|v| v.as_str()).unwrap_or("");
+            let backup_path = get_db_bkp_file_path(&state.data_dir, backup_file);
+            if let Some(backup_path) = backup_path.as_ref().filter(|path| path.exists()) {
+                tracing::info!("Deleting backup file {}", backup_file);
+                if let Err(err) = std::fs::remove_file(backup_path) {
+                    tracing::warn!("Unable to delete {}: {}", backup_file, err);
+                    return;
+                }
+                emit_plugin_event(
+                    &state,
+                    "databaseDeleteBackup",
+                    &json!({"file_name": backup_file}),
+                );
+                broadcast(&state, "database_delete_done", json!({"file_name": backup_file}));
+                emit_backups_list(&sock, &state);
+            } else {
+                tracing::warn!("Unable to delete {}: File does not exist", backup_file);
+            }
+        },
+    );
 
     socket.on("list_backups", move |sock: SocketRef, s: State<SharedState>| async move {
         let state = s.0.clone();
-        let mut files = Vec::new();
-        let dir = format!("{}/db_bkp", state.data_dir);
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if name.ends_with(".db") {
-                        files.push(name.to_string());
-                    }
+        emit_backups_list(&sock, &state);
+    });
+}
+
+/// Python: server.py get_db_bkp_file_path — returns the path to the given
+/// file in the database-backup directory, or None when the name is not a
+/// plain file name (empty, '.' or '..', or any path component).
+fn get_db_bkp_file_path(data_dir: &str, file_name: &str) -> Option<std::path::PathBuf> {
+    if !is_plain_db_bkp_file_name(file_name) {
+        tracing::warn!(
+            "Ignoring database-backup file name that is not a plain file name: {}",
+            file_name
+        );
+        return None;
+    }
+    Some(std::path::Path::new(data_dir).join("db_bkp").join(file_name))
+}
+
+/// True when `file_name` is a single plain name: no directory components
+/// (os.path.basename(file_name) == file_name) and not '.' or '..'.
+fn is_plain_db_bkp_file_name(file_name: &str) -> bool {
+    if file_name.is_empty() || file_name == "." || file_name == ".." {
+        return false;
+    }
+    std::path::Path::new(file_name)
+        .file_name()
+        .and_then(|name| name.to_str())
+        == Some(file_name)
+}
+
+/// Python: RHData.list_backup_files — sorted list of database files in the
+/// backup directory, or None when the directory does not exist.
+fn list_backup_files(data_dir: &str) -> Option<Vec<String>> {
+    let dir = std::path::Path::new(data_dir).join("db_bkp");
+    if !dir.exists() {
+        return None;
+    }
+    let mut files = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            if !entry.path().is_file() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                if name.ends_with(".db") {
+                    files.push(name.to_string());
                 }
             }
         }
-        files.sort();
-        files.reverse(); // newest first, matching list_backup_files()
-        let _ = sock.emit("backups_list", &json!({"backup_files": files}));
+    }
+    files.sort_by_key(|name| name.to_lowercase());
+    Some(files)
+}
+
+/// Python: on_list_backups — emit backups_list to the requesting socket.
+fn emit_backups_list(socket: &SocketRef, state: &SharedState) {
+    let payload = match list_backup_files(&state.data_dir) {
+        Some(files) => json!({"backup_files": files}),
+        None => json!({"backup_files": Value::Null}),
+    };
+    let _ = socket.emit("backups_list", &payload);
+}
+
+/// Python: base64.encodebytes — line-wrapped at 76 characters with LF and a
+/// trailing newline, matching the file_data payload the JS page decodes.
+fn base64_encodebytes(data: &[u8]) -> String {
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+    let mut out = String::with_capacity(encoded.len() + encoded.len() / 76 + 1);
+    for chunk in encoded.as_bytes().chunks(76) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+        out.push('\n');
+    }
+    out
+}
+
+/// Python: download_database — read a database file and emit
+/// database_bkp_done with {file_name, file_data (base64)} to the requesting
+/// socket.
+fn emit_database_bkp(socket: &SocketRef, db_file: &std::path::Path) {
+    let bytes = match std::fs::read(db_file) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!("Error reading database file {:?}: {}", db_file, err);
+            return;
+        }
+    };
+    let file_name = db_file
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let _ = socket.emit(
+        "database_bkp_done",
+        &json!({
+            "file_name": file_name,
+            "file_data": base64_encodebytes(&bytes),
+        }),
+    );
+}
+
+/// Python: RHData.backup_db_file(copy_flag=True) — copy the live database to
+/// db_bkp/database_<YYYYMMDD_HHMMSS>.db (timestamp from the DB file mtime).
+/// Returns the backup file name (basename) or None on failure.
+fn backup_db_file(state: &SharedState) -> Option<String> {
+    let data_dir = std::path::Path::new(&state.data_dir);
+    let db_path = data_dir.join("database.db");
+    let bkp_dir = data_dir.join("db_bkp");
+    if let Err(err) = std::fs::create_dir_all(&bkp_dir) {
+        tracing::warn!("Error backing up database file: {}", err);
+        return None;
+    }
+
+    // Flush the WAL into the main file before the copy so recent changes are
+    // included (Python: PRAGMA wal_checkpoint(TRUNCATE) in backup_db_file).
+    let _ = db::with_db(state, |conn| {
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
     });
+
+    let timestamp = std::fs::metadata(&db_path)
+        .and_then(|meta| meta.modified())
+        .map(|mtime| {
+            let local: chrono::DateTime<chrono::Local> = mtime.into();
+            local.format("%Y%m%d_%H%M%S").to_string()
+        })
+        .unwrap_or_else(|_| chrono::Local::now().format("%Y%m%d_%H%M%S").to_string());
+
+    let mut name = format!("database_{}.db", timestamp);
+    if bkp_dir.join(&name).is_file() {
+        // An existing backup with the same timestamp: Python falls back to
+        // the current time rather than overwriting it.
+        name = format!("database_{}.db", chrono::Local::now().format("%Y%m%d_%H%M%S"));
+    }
+    if let Err(err) = std::fs::copy(&db_path, bkp_dir.join(&name)) {
+        tracing::warn!("Error backing up database file: {}", err);
+        return None;
+    }
+    Some(name)
+}
+
+/// Validates a database backup before it replaces the live database.
+fn validate_database_backup(db_path: &std::path::Path) -> Result<(), String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|err| format!("unable to open database: {}", err))?;
+    let check: String = conn
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .map_err(|err| format!("quick_check failed: {}", err))?;
+    if !check.eq_ignore_ascii_case("ok") {
+        return Err("Database file is damaged".to_string());
+    }
+    let mut tables = std::collections::HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+            .map_err(|err| format!("table query failed: {}", err))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|err| format!("table query failed: {}", err))?;
+        for row in rows {
+            tables.insert(row.map_err(|err| format!("table query failed: {}", err))?);
+        }
+    }
+    for required in ["global_settings", "pilot", "heat", "race_format"] {
+        if !tables.contains(required) {
+            return Err("File is not a RotorHazard event database".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Python: restore_database_file — stop the background loops, replace the
+/// live database with the backup file, reopen the connection and reset the
+/// race state. Returns true on success.
+fn restore_database_file(state: &SharedState, backup_path: &std::path::Path) -> bool {
+    if let Err(err) = validate_database_backup(backup_path) {
+        tracing::warn!("Database recovery failed: {}", err);
+        return false;
+    }
+
+    let was_paused = state
+        .bg_paused
+        .swap(true, std::sync::atomic::Ordering::Relaxed);
+    let data_dir = std::path::Path::new(&state.data_dir);
+    let db_path = data_dir.join("database.db");
+    let temp_path = data_dir.join(format!("database.db.restore.{}", std::process::id()));
+
+    let result: Result<(), String> = (|| {
+        std::fs::copy(backup_path, &temp_path)
+            .map_err(|err| format!("copy {}: {}", backup_path.display(), err))?;
+
+        let mut guard = state
+            .db
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Close the live connection before replacing the file under it.
+        let placeholder = rusqlite::Connection::open_in_memory()
+            .map_err(|err| format!("cannot open temporary connection: {}", err))?;
+        let old = std::mem::replace(&mut *guard, placeholder);
+        let _ = old.close();
+
+        // A stale WAL from the old database would be replayed onto the
+        // restored file, so remove it before the rename.
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", db_path.display(), suffix));
+        }
+        if let Err(err) = std::fs::rename(&temp_path, &db_path) {
+            let _ = std::fs::remove_file(&temp_path);
+            if let Ok(conn) = db::open_or_init(&state.data_dir) {
+                *guard = conn;
+            }
+            return Err(format!("replace database: {}", err));
+        }
+        match db::open_or_init(&state.data_dir) {
+            Ok(conn) => {
+                *guard = conn;
+                Ok(())
+            }
+            Err(err) => {
+                if let Ok(conn) = db::open_or_init(&state.data_dir) {
+                    *guard = conn;
+                }
+                Err(format!("open restored database: {}", err))
+            }
+        }
+    })();
+
+    if result.is_ok() {
+        reset_race_state_after_restore(state);
+    }
+    state
+        .bg_paused
+        .store(was_paused, std::sync::atomic::Ordering::Relaxed);
+    match result {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!("Unexpected error in 'restore_database_file()': {}", err);
+            false
+        }
+    }
+}
+
+/// Rebuilds the in-memory race state after a database restore: the Python
+/// restore_database_file() constructs a new RHRace and calls
+/// init_race_state() / init_interface_state().
+fn reset_race_state_after_restore(state: &SharedState) {
+    let num_nodes = state.node_count();
+    let (heat_id, format_id, profile_id) = db::with_db(state, |conn| {
+        let stored_heat = db::get_option(conn, "currentHeat")
+            .and_then(|value| value.parse::<i64>().ok());
+        let active_heat = stored_heat.filter(|&heat_id| {
+            conn.query_row(
+                "SELECT active FROM heat WHERE id = ?1",
+                [heat_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .ok()
+                == Some(1)
+        });
+        // get_initial_heat_id: the currentHeat when active, otherwise the
+        // first active heat.
+        let heat_id = active_heat.or_else(|| {
+            conn.query_row(
+                "SELECT id FROM heat WHERE active = 1 ORDER BY id LIMIT 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .ok()
+        });
+        let format_id = db::get_option_int(conn, "currentFormat", 1);
+        let profile_id = db::current_profile_id(conn);
+        (heat_id, format_id, profile_id)
+    });
+    // Query the pilots before taking the race lock (lock order: db, then
+    // race).
+    let node_pilots = match heat_id {
+        Some(heat_id) => db::with_db(state, |conn| heat_node_pilots(conn, heat_id, num_nodes)),
+        None => vec![None; num_nodes],
+    };
+    {
+        let mut race = state.race.lock().unwrap();
+        *race = RaceState::new(num_nodes);
+        race.format_id = format_id;
+        race.current_heat = heat_id;
+        race.node_pilots = node_pilots;
+    }
+    // Python: on_discard_laps + emit_current_laps + emit_current_heat.
+    race_ops::discard_laps(state);
+    let _ = handle_set_profile(state, profile_id);
+    let payload = db::with_db(state, |conn| {
+        let race = state.race.lock().unwrap();
+        payloads::build_current_heat(conn, &race)
+    });
+    broadcast(state, "current_heat", payload);
+    let laps = db::with_db(state, |conn| {
+        let race = state.race.lock().unwrap();
+        payloads::build_current_laps(conn, &race)
+    });
+    broadcast(state, "current_laps", laps);
+    emit_race_status_from(state);
 }
 
 fn heat_node_pilots(conn: &rusqlite::Connection, heat_id: i64, num_nodes: usize) -> Vec<Option<i64>> {
@@ -4851,4 +5213,64 @@ fn register_fwupd_handlers(socket: SocketRef, _state: SharedState) {
             .ok();
         },
     );
+}
+
+#[cfg(test)]
+mod db_bkp_tests {
+    use super::{base64_encodebytes, get_db_bkp_file_path, is_plain_db_bkp_file_name};
+
+    #[test]
+    fn db_bkp_names_must_be_plain_file_names() {
+        let data_dir = "/tmp/rh-data";
+        assert!(is_plain_db_bkp_file_name("database_20260101_120000.db"));
+        assert!(is_plain_db_bkp_file_name("my-backup.db"));
+        assert_eq!(
+            get_db_bkp_file_path(data_dir, "database_20260101_120000.db"),
+            Some(
+                std::path::Path::new(data_dir)
+                    .join("db_bkp")
+                    .join("database_20260101_120000.db")
+            )
+        );
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../database.db",
+            "a/b.db",
+            "/etc/passwd",
+            "db_bkp/../../database.db",
+            "./database.db",
+            "a/",
+            "a/..",
+            "a/.",
+        ] {
+            assert!(
+                !is_plain_db_bkp_file_name(bad),
+                "{:?} should be refused",
+                bad
+            );
+            assert!(
+                get_db_bkp_file_path(data_dir, bad).is_none(),
+                "{:?} should be refused",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn base64_encodebytes_matches_python() {
+        // base64.encodebytes(b"") == b""; base64.encodebytes(b"x") == b"eA==\n"
+        assert_eq!(base64_encodebytes(b""), "");
+        assert_eq!(base64_encodebytes(b"x"), "eA==\n");
+        // 57 x's encode to 76 chars: one wrapped line with a trailing LF.
+        let one_line = base64_encodebytes(&[b'x'; 57]);
+        assert_eq!(one_line.len(), 77);
+        assert_eq!(one_line.lines().count(), 1);
+        assert!(one_line.ends_with('\n'));
+        // 58 x's need a second line, wrapped exactly like Python.
+        let two_lines = base64_encodebytes(&[b'x'; 58]);
+        assert_eq!(two_lines.lines().count(), 2);
+        assert!(two_lines.ends_with('\n'));
+    }
 }
