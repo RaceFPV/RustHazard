@@ -45,6 +45,7 @@ mod scanner;
 mod sensor;
 mod socket;
 mod state;
+mod system_power;
 mod url_port;
 mod util;
 
@@ -124,6 +125,7 @@ async fn main() {
                 "DEF_NODE_FWUPDATE_URL": "",
                 "SHUTDOWN_BUTTON_GPIOPIN": 18,
                 "SHUTDOWN_BUTTON_DELAYMS": 2500,
+                "SHOW_SHUTDOWN_BUTTONS": null,
                 "DB_AUTOBKP_NUM_KEEP": 30,
                 "SYNC_LEADTIME_SECS": 0.9,
                 "AUDIO_SINGLE_TAB": true,
@@ -177,6 +179,27 @@ async fn main() {
         std::fs::write(&config_path, serde_json::to_string_pretty(&default_config).unwrap())
             .expect("failed to write default config.json");
         tracing::info!("Created default configuration file (admin/rotorhazard credentials)");
+    }
+
+    // RH_SHOW_SHUTDOWN_BUTTONS=1 shows the shutdown/reboot buttons unless the
+    // config says otherwise (util/system_power.py, server.py start()).
+    if std::env::var("RH_SHOW_SHUTDOWN_BUTTONS").ok().as_deref() == Some("1") {
+        let shown = std::fs::read_to_string(&config_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|cfg| {
+                cfg.get("GENERAL")
+                    .and_then(|g| g.get("SHOW_SHUTDOWN_BUTTONS"))
+                    .cloned()
+            });
+        if shown.map_or(true, |v| v.is_null()) {
+            crate::phase3::persist_config_item(
+                &data_dir,
+                "GENERAL",
+                "SHOW_SHUTDOWN_BUTTONS",
+                &json!(true),
+            );
+        }
     }
 
     // Server Log page: the file the page replays and tails (Python: log.py)
