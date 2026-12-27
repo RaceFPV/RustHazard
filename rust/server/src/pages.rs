@@ -213,6 +213,7 @@ pub fn page_context(path: &str, state: &crate::state::SharedState) -> serde_json
         "/run" | "/current" => json!({ "nodes": nodes }),
         "/advanced-settings" => json!({
             "mockSignals": crate::mock::signal_entries(),
+            "show_shutdown_buttons": crate::system_power::is_buttons_shown(state),
             // render_advanced_settings: nodeModules=[module.summary() for
             // module in node_modules.find_node_modules(...)]
             "nodeModules": crate::node_modules::interface_modules(state)
@@ -257,6 +258,7 @@ pub fn page_context(path: &str, state: &crate::state::SharedState) -> serde_json
             json!({
                 "show_select_nodes": node_count <= 0
                     && (state.is_ui_message_set("node-port") || configured.is_empty()),
+                "show_shutdown_buttons": crate::system_power::is_buttons_shown(state),
             })
         }
         _ => serde_json::Value::Null,
@@ -273,6 +275,7 @@ fn read_config_item(data_dir: &str, section: &str, key: &str) -> serde_json::Val
             ("GENERAL", "SECONDARY_TIMEOUT") => json!(300),
             ("GENERAL", "SHUTDOWN_BUTTON_GPIOPIN") => json!(18),
             ("GENERAL", "SHUTDOWN_BUTTON_DELAYMS") => json!(2500),
+            ("GENERAL", "SHOW_SHUTDOWN_BUTTONS") => serde_json::Value::Null,
             ("GENERAL", "DB_AUTOBKP_NUM_KEEP") => json!(30),
             ("GENERAL", "RACE_START_DELAY_EXTRA_SECS") => json!(0.9),
             ("HARDWARE", "I2C_BUS") => json!(0),

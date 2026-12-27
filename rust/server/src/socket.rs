@@ -2533,9 +2533,15 @@ fn register_settings_handlers(socket: SocketRef, _state: SharedState) {
         if !socket_authed(&sock, &state) { return; }
         tracing::info!("Rebooting host on admin request");
         broadcast(&state, "reboot_pi", Value::Null);
-        let _ = std::process::Command::new("sudo")
-            .args(["-n", "systemctl", "reboot"])
-            .status();
+        match crate::system_power::get_command(&state, true) {
+            Some(command) => {
+                tracing::debug!("Executing system command:  {}", command);
+                crate::system_power::execute(&command);
+            }
+            None => tracing::warn!(
+                "Not executing system reboot command because not enabled on this system"
+            ),
+        }
     });
 
     socket.on("shutdown_pi", move |sock: SocketRef, s: State<SharedState>| async move {
@@ -2543,9 +2549,15 @@ fn register_settings_handlers(socket: SocketRef, _state: SharedState) {
         if !socket_authed(&sock, &state) { return; }
         tracing::info!("Shutting host down on admin request");
         broadcast(&state, "shutdown_pi", Value::Null);
-        let _ = std::process::Command::new("sudo")
-            .args(["-n", "systemctl", "poweroff"])
-            .status();
+        match crate::system_power::get_command(&state, false) {
+            Some(command) => {
+                tracing::debug!("Executing system command:  {}", command);
+                crate::system_power::execute(&command);
+            }
+            None => tracing::warn!(
+                "Not executing system shutdown command because not enabled on this system"
+            ),
+        }
     });
 
     socket.on("refresh_page", move |sock: SocketRef, s: State<SharedState>| async move {
