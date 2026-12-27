@@ -18,7 +18,7 @@ pub const NODE_FW_PATHNAME: &str = "firmware/RH_S32_BPill_node.bin";
 /// for the port selected for node firmware update
 pub const FWUPD_PORT_WAIT_SECS: f64 = 2.0;
 /// after a failed connection to a port that may be an ESP32
-const ESP32_PORT_WAIT_SECS: f64 = 3.0;
+pub const ESP32_PORT_WAIT_SECS: f64 = 3.0;
 /// default S32_BPill firmware URL used by "dev" server versions (stm32loader.py)
 const DEF_BINSRC_STR: &str = "http://www.rotorhazard.com/fw/dev/current/RH_S32_BPill_node.bin";
 
@@ -138,8 +138,7 @@ pub fn set_selection(
 }
 
 /// clears the node board selected for firmware update (clearFwupdSelection);
-/// the caller is the serial-ports-change flow (not ported yet)
-#[allow(dead_code)]
+/// called by the serial-ports-change flow when a port is opened as a node port
 pub fn clear_selection(state: &SharedState) {
     state.fwupd.lock().unwrap().selection = None;
 }

@@ -143,7 +143,10 @@ pub fn render(template: &str, num_nodes: usize, extra: serde_json::Value) -> Res
         "led_enabled": false,
         "led_events_enabled": false,
         "vrx_enabled": false,
-        "server_messages": "",
+        "server_messages": PAGE_STATE
+            .get()
+            .map(|s| s.ui_server_messages_str())
+            .unwrap_or_default(),
     });
     if let (Some(base), Some(extra_obj)) = (ctx.as_object_mut(), extra.as_object()) {
         for (k, v) in extra_obj {
@@ -243,6 +246,16 @@ pub fn page_context(path: &str, state: &crate::state::SharedState) -> serde_json
                     String::new()
                 },
                 "fwupd_port_str": fwupd_port_str,
+            })
+        }
+        // server.py render_settings: the "Select Nodes" button is shown when
+        // there are no nodes and either a missing-port warning is displayed
+        // or no serial ports are configured
+        "/settings" => {
+            let configured = crate::fwupd::configured_serial_ports(state);
+            json!({
+                "show_select_nodes": node_count <= 0
+                    && (state.is_ui_message_set("node-port") || configured.is_empty()),
             })
         }
         _ => serde_json::Value::Null,

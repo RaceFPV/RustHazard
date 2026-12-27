@@ -362,12 +362,6 @@ impl SocketClient {
         }
     }
 
-    /// True if an event with the given name is buffered (does not consume it).
-    pub fn has_event(&self, event: &str) -> bool {
-        let (lock, _) = &*self.shared;
-        lock.lock().unwrap().iter().any(|(name, _)| name == event)
-    }
-
     /// Waits until both named events have been buffered (in any order) and
     /// removes them, returning their payloads. Used where a handler emits two
     /// events that may be queued in either order.

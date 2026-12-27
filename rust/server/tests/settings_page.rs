@@ -247,3 +247,50 @@ fn get_pi_time_answers_with_the_server_clock() {
     client.disconnect();
     server.stop();
 }
+
+#[test]
+fn settings_page_shows_select_nodes_with_a_missing_port_and_no_nodes() {
+    // render_settings: show_select_nodes = (no nodes and (missing-port UI
+    // message or no SERIAL_PORTS configured)). A configured port that is
+    // missing at startup sets the 'node-port' warning and leaves 0 nodes.
+    let mut server = spawn_server_with_config(&json!({
+        "SECRETS": {"ADMIN_USERNAME": "", "ADMIN_PASSWORD": ""},
+        "GENERAL": {
+            "HTTP_PORT": 0,
+            "DEBUG": false,
+            "MOCK_NODE_SIGNAL": "0",
+            "SERIAL_PORTS": ["/dev/rh-no-such-port"]
+        }
+    }));
+    let mut resp = ureq::get(&format!("{}/settings", server.base_url))
+        .call()
+        .expect("GET /settings");
+    assert_eq!(resp.status(), 200);
+    let body = resp.body_mut().read_to_string().unwrap_or_default();
+    assert!(
+        body.contains("id=\"select_nodes\""),
+        "Select Nodes button missing from the settings page"
+    );
+    // the missing-port warning is rendered as a server message
+    assert!(
+        body.contains("class=\"node-port node-port-missing warning\"")
+            && body.contains("Port /dev/rh-no-such-port cannot be accessed"),
+        "missing-port warning not rendered in the settings page"
+    );
+    server.stop();
+}
+
+#[test]
+fn settings_page_hides_select_nodes_when_nodes_exist() {
+    let mut server = spawn_server();
+    let mut resp = ureq::get(&format!("{}/settings", server.base_url))
+        .call()
+        .expect("GET /settings");
+    assert_eq!(resp.status(), 200);
+    let body = resp.body_mut().read_to_string().unwrap_or_default();
+    assert!(
+        !body.contains("id=\"select_nodes\""),
+        "Select Nodes button must be hidden when nodes exist"
+    );
+    server.stop();
+}
