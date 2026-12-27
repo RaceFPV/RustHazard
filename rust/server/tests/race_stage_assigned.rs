@@ -20,8 +20,10 @@ fn epoch_ms_now() -> f64 {
 }
 
 fn join_mirror(client: &SocketClient) {
+    // wait for the server's reply so a loaded machine cannot reorder the
+    // trigger before the mirror join is processed
     client.emit("join_cluster_ex", &json!({ "mode": "mirror" }));
-    std::thread::sleep(Duration::from_millis(250));
+    client.wait_for("join_cluster_response", T);
     client.drain();
 }
 
