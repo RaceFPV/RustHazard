@@ -5,7 +5,8 @@
 //! crossings, '3'/'4' pass-peak-only variants.  The setting may hold the
 //! number or the provider name; an unknown name falls back to 'none'.
 
-use crate::state::MockNodeState;
+use crate::db;
+use crate::state::{MockNodeState, SharedState};
 use serde_json::json;
 use serde_json::Value;
 
@@ -362,6 +363,255 @@ pub fn mock_rand_pct(seed: &mut u64) -> i64 {
     ((*seed >> 33) as i64).rem_euclid(100)
 }
 
+
+// ---------------------------------------------------------------------------
+// Runtime mock node add/remove (MockInterface.py + server.py + RaceContext.py)
+// ---------------------------------------------------------------------------
+
+/// MockInterface.add_mock_nodes: appends `count` mock nodes after the ones
+/// already present (each a fresh MockInterface._new_node state) and returns
+/// the number added.  The seats already present keep their state.
+pub fn add_mock_nodes(nodes: &mut Vec<MockNodeState>, count: usize) -> usize {
+    nodes.reserve(count);
+    for _ in 0..count {
+        nodes.push(MockNodeState::new());
+    }
+    count
+}
+
+/// MockInterface.remove_mock_nodes: removes up to `count` mock nodes from the
+/// end and returns the number removed.  The seats that remain keep their state.
+pub fn remove_mock_nodes(nodes: &mut Vec<MockNodeState>, count: usize) -> usize {
+    let removed = count.min(nodes.len());
+    nodes.truncate(nodes.len() - removed);
+    removed
+}
+
+/// Parses a config value the way Python's `int(data['value'] or 0)` does:
+/// null/false/empty -> 0, bools -> 1/0, numbers -> truncating integer, numeric
+/// strings -> integer; anything else -> None.
+pub fn parse_int_value(value: &Value) -> Option<i64> {
+    match value {
+        Value::Null => Some(0),
+        Value::Bool(flag) => Some(if *flag { 1 } else { 0 }),
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Some(0)
+            } else {
+                trimmed.parse::<i64>().ok()
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The raw GENERAL.MOCK_NODES value from a parsed config.json (0 if absent).
+pub fn config_mock_nodes_from_json(config: &Value) -> i64 {
+    config
+        .get("GENERAL")
+        .and_then(|g| g.get("MOCK_NODES"))
+        .and_then(parse_int_value)
+        .unwrap_or(0)
+}
+
+/// The saved GENERAL.MOCK_NODES setting (0 when unset or invalid).
+pub fn configured_mock_nodes(state: &SharedState) -> i64 {
+    if let Some(v) = state
+        .config_items
+        .lock()
+        .unwrap()
+        .get("GENERAL_MOCK_NODES")
+        .cloned()
+    {
+        return parse_int_value(&v).unwrap_or(0);
+    }
+    db::get_config_value(state, "GENERAL", "MOCK_NODES")
+        .and_then(|v| parse_int_value(&v))
+        .unwrap_or(0)
+}
+
+/// RaceContext.get_num_mock_nodes: the largest of the 'MOCK_NODES' setting
+/// (or the given value), the minimum set at startup and the RH_NODES
+/// environment variable, never below zero.
+pub fn resolve_num_mock_nodes(config_value: i64, mock_nodes_min: usize, env_value: i64) -> usize {
+    config_value
+        .max(mock_nodes_min as i64)
+        .max(env_value)
+        .max(0) as usize
+}
+
+/// RaceContext.get_num_mock_nodes: reads 'config_value' (or the saved
+/// 'MOCK_NODES' setting when None) and the 'RH_NODES' environment variable.
+pub fn get_num_mock_nodes(state: &SharedState, config_value: Option<i64>) -> usize {
+    let config_value = config_value.unwrap_or_else(|| configured_mock_nodes(state));
+    let env_value = std::env::var("RH_NODES")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    resolve_num_mock_nodes(config_value, state.mock_nodes_min, env_value)
+}
+
+/// Number of mock nodes currently registered.  Real hardware nodes take the
+/// leading seats (interface_mapper order); the remaining seats are mock nodes.
+pub fn mock_node_count(state: &SharedState) -> usize {
+    let hw_count = state
+        .hardware
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|hw| hw.num_nodes())
+        .unwrap_or(0);
+    state.node_count().saturating_sub(hw_count)
+}
+
+/// server.py apply_mock_nodes_change: adds or removes mock nodes to match the
+/// mock-node count, without a restart; returns the number of mock nodes.
+/// Other pages are refreshed to show the change, except the client with the
+/// session id 'skip_sid' (if given).
+pub fn apply_mock_nodes_change(
+    state: &SharedState,
+    skip_sid: Option<socketioxide::socket::Sid>,
+) -> usize {
+    let target_count = get_num_mock_nodes(state, None);
+    let current_count = mock_node_count(state);
+    if target_count == current_count {
+        return current_count;
+    }
+    let added = target_count.saturating_sub(current_count);
+    let removed = current_count.saturating_sub(target_count);
+    let old_total = state.node_count();
+    let new_total = old_total.saturating_add(added).saturating_sub(removed);
+
+    // interface_mapper.set_mock_node_count + MockInterface.add_mock_nodes /
+    // remove_mock_nodes: seats are added or removed at the end; the state of
+    // the kept seats is preserved.
+    {
+        let mut mock = state.mock.lock().unwrap();
+        if added > 0 {
+            add_mock_nodes(&mut mock, added);
+        } else {
+            remove_mock_nodes(&mut mock, removed);
+        }
+        if mock.len() < new_total {
+            mock.resize_with(new_total, MockNodeState::new);
+        } else if mock.len() > new_total {
+            mock.truncate(new_total);
+        }
+    }
+    {
+        let mut scan = state.scan.lock().unwrap();
+        if scan.len() < new_total {
+            scan.resize_with(new_total, crate::state::ScanState::default);
+        } else {
+            scan.truncate(new_total);
+        }
+    }
+    {
+        let mut race = state.race.lock().unwrap();
+        if race.node_laps.len() < new_total {
+            race.node_laps.resize_with(new_total, Vec::new);
+        } else {
+            race.node_laps.truncate(new_total);
+        }
+        if race.node_pilots.len() < new_total {
+            race.node_pilots.resize(new_total, None);
+        } else {
+            race.node_pilots.truncate(new_total);
+        }
+    }
+    state.set_node_count(new_total);
+
+    apply_nodes_change(state, added, removed);
+    tracing::info!(
+        "Mock nodes changed from {} to {}; number of nodes now {}",
+        current_count,
+        target_count,
+        state.node_count()
+    );
+    crate::socket::emit_refresh_page(state, skip_sid);
+    target_count
+}
+
+/// server.py apply_nodes_change: updates the seats, race state and server
+/// info after nodes were added or removed at runtime.
+pub fn apply_nodes_change(state: &SharedState, added: usize, removed: usize) {
+    // interface.add_callbacks()/reindex_nodes(): seats are the vector positions
+    // in this build, and callbacks are wired to the plugin bridge events
+    init_race_state(state);
+
+    let payload = json!({
+        "num_nodes": state.node_count(),
+        "added": added,
+        "removed": removed,
+    });
+    // Evt.NODES_CHANGE ('nodesChange'); socket clients receive it as
+    // 'nodes_change'.
+    crate::socket::broadcast(state, "nodes_change", payload.clone());
+    crate::socket::emit_plugin_event(state, "nodesChange", &payload);
+}
+
+/// server.py init_race_state: expand the heats for the current node count,
+/// resend the profile values, reset the current laps and rebuild the current
+/// heat's seat assignments.
+fn init_race_state(state: &SharedState) {
+    expand_heats(state);
+
+    // Send profile values to the nodes (on_set_profile(profile, emit_vals=False))
+    let profile_id = db::with_db(state, |conn| db::current_profile_id(conn));
+    crate::socket::apply_profile_for_nodes(state, profile_id);
+
+    // Python: set_heat(initial_heat_id, force=True) rebuilds the seat pilots
+    // from the heat_node rows for the current heat.
+    let num_nodes = state.node_count();
+    let current_heat = state.race.lock().unwrap().current_heat;
+    let pilots = match current_heat {
+        Some(heat_id) => {
+            db::with_db(state, |conn| crate::socket::heat_node_pilots(conn, heat_id, num_nodes))
+        }
+        None => vec![None; num_nodes],
+    };
+    {
+        let mut race = state.race.lock().unwrap();
+        race.node_laps = vec![Vec::new(); num_nodes];
+        race.node_pilots = pilots;
+    }
+}
+
+/// server.py expand_heats: ensure every heat has enough slots for the current
+/// number of nodes.
+fn expand_heats(state: &SharedState) {
+    let num_nodes = state.node_count();
+    db::with_db(state, |conn| {
+        let mut heats: Vec<i64> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT id FROM heat") {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, i64>(0)) {
+                heats.extend(rows.flatten());
+            }
+        }
+        for heat_id in heats {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM heat_node WHERE heat_id = ?1",
+                    [heat_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            for _ in count..num_nodes as i64 {
+                let id = db::next_heat_node_id(conn);
+                let _ = conn.execute(
+                    "INSERT INTO heat_node (id, heat_id, node_index, pilot_id, color, method, seed_rank, seed_id)
+                     VALUES (?1, ?2, NULL, NULL, NULL, 0, NULL, NULL)",
+                    rusqlite::params![id, heat_id],
+                );
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,5 +737,80 @@ mod tests {
     #[test]
     fn load_replay_missing_file_is_none() {
         assert!(load_replay("/nonexistent/mock_data_1.csv").is_none());
+    }
+
+    #[test]
+    fn add_and_remove_mock_nodes_keep_kept_seat_state() {
+        let mut nodes = vec![
+            MockNodeState::new(),
+            MockNodeState::new(),
+            MockNodeState::new(),
+        ];
+        nodes[0].current_rssi = 77;
+        nodes[0].loop_time = 42;
+        nodes[0].lap_number = 5;
+        nodes[1].crossing_flag = true;
+        nodes[1].pass_peak_rssi = 91;
+        nodes[2].pass_nadir_rssi = 33;
+
+        // add_mock_nodes appends new seats at the end; existing state stays
+        assert_eq!(add_mock_nodes(&mut nodes, 2), 2);
+        assert_eq!(nodes.len(), 5);
+        assert_eq!(nodes[0].current_rssi, 77);
+        assert_eq!(nodes[0].loop_time, 42);
+        assert_eq!(nodes[0].lap_number, 5);
+        assert!(nodes[1].crossing_flag);
+        assert_eq!(nodes[1].pass_peak_rssi, 91);
+        assert_eq!(nodes[2].pass_nadir_rssi, 33);
+        // new nodes have fresh MockNodeState defaults
+        assert_eq!(nodes[3].current_rssi, 0);
+        assert_eq!(nodes[3].loop_time, 1);
+        assert_eq!(nodes[4].current_rssi, 0);
+        assert_eq!(nodes[4].pass_nadir_rssi, 100);
+
+        // remove_mock_nodes removes from the end; the kept seats keep state
+        assert_eq!(remove_mock_nodes(&mut nodes, 2), 2);
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[0].current_rssi, 77);
+        assert!(nodes[1].crossing_flag);
+        assert_eq!(nodes[2].pass_nadir_rssi, 33);
+
+        // removing more than are present removes what is there
+        assert_eq!(remove_mock_nodes(&mut nodes, 10), 3);
+        assert!(nodes.is_empty());
+
+        // adding zero is a no-op
+        assert_eq!(add_mock_nodes(&mut nodes, 0), 0);
+        assert!(nodes.is_empty());
+    }
+
+    #[test]
+    fn get_num_mock_nodes_is_largest_of_config_minimum_and_env() {
+        // RaceContext.get_num_mock_nodes: config value, startup minimum and
+        // RH_NODES are floored; the result is never negative.
+        assert_eq!(resolve_num_mock_nodes(12, 8, 8), 12);
+        assert_eq!(resolve_num_mock_nodes(3, 8, 8), 8);
+        assert_eq!(resolve_num_mock_nodes(0, 8, 0), 8);
+        assert_eq!(resolve_num_mock_nodes(0, 0, 0), 0);
+        assert_eq!(resolve_num_mock_nodes(5, 0, 8), 8);
+        assert_eq!(resolve_num_mock_nodes(-4, 0, 0), 0);
+    }
+
+    #[test]
+    fn config_int_parsing_matches_python_int() {
+        assert_eq!(parse_int_value(&json!(12)), Some(12));
+        assert_eq!(parse_int_value(&json!("3")), Some(3));
+        assert_eq!(parse_int_value(&json!(" 4 ")), Some(4));
+        assert_eq!(parse_int_value(&json!(3.9)), Some(3));
+        assert_eq!(parse_int_value(&json!(null)), Some(0));
+        assert_eq!(parse_int_value(&json!("")), Some(0));
+        assert_eq!(parse_int_value(&json!(false)), Some(0));
+        assert_eq!(parse_int_value(&json!(true)), Some(1));
+        assert_eq!(parse_int_value(&json!("junk")), None);
+        assert_eq!(
+            config_mock_nodes_from_json(&json!({"GENERAL": {"MOCK_NODES": 12}})),
+            12
+        );
+        assert_eq!(config_mock_nodes_from_json(&json!({"GENERAL": {}})), 0);
     }
 }

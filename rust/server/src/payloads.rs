@@ -271,7 +271,7 @@ pub fn build_race_status(conn: &Connection, race: &RaceState) -> Value {
 pub fn build_current_heat(conn: &Connection, race: &RaceState) -> Value {
     let mut heat_nodes = serde_json::Map::new();
     for idx in 0..race.node_laps.len() {
-        let pilot_id = race.node_pilots[idx];
+        let pilot_id = race.node_pilots.get(idx).copied().flatten();
         let callsign = pilot_id
             .and_then(|pid| {
                 conn.query_row(
@@ -340,11 +340,16 @@ pub fn seat_colors(state: &crate::state::SharedState) -> Vec<String> {
 }
 
 pub fn build_seat_data(state: &crate::state::SharedState) -> Value {
-    let seat_colors: Vec<String> = seat_colors(state);
-    let seats: Vec<Value> = seat_colors
-        .iter()
-        .enumerate()
-        .map(|(i, c)| json!({"seat_id": i, "color": c}))
+    let stored = seat_colors(state);
+    let colors: Vec<String> = if stored.is_empty() {
+        DEFAULT_SEAT_COLORS.iter().map(|s| s.to_string()).collect()
+    } else {
+        stored
+    };
+    // RHUI.emit_seat_data: one seat per node, cycling through the palette
+    // (seatColors[seat % len(seatColors)])
+    let seats: Vec<Value> = (0..state.node_count())
+        .map(|i| json!({"seat_id": i, "color": colors[i % colors.len()]}))
         .collect();
     json!({
         "seats": seats,
@@ -396,7 +401,7 @@ pub fn build_enter_exit_levels(conn: &Connection) -> Value {
 pub fn build_current_laps(conn: &Connection, race: &RaceState) -> Value {
     let mut nodes = Vec::new();
     for idx in 0..race.node_laps.len() {
-        let pilot_id = race.node_pilots[idx];
+        let pilot_id = race.node_pilots.get(idx).copied().flatten();
         let pilot = pilot_id.and_then(|pid| {
             conn.query_row(
                 "SELECT id, name, callsign FROM pilot WHERE id = ?1",

@@ -248,14 +248,23 @@ async fn main() {
         if found > 0 { Some(hw) } else { None }
     };
 
-    // node count: serial hardware count if found, else RH_NODES (min 8)
+    // mock-node minimum: the mock interface uses at least 8 seats when no
+    // hardware is present (RaceContext.get_num_mock_nodes' startup minimum)
+    let mock_nodes_min: usize = if hardware_opt.is_some() { 0 } else { 8 };
+    let config_mock_nodes: i64 = std::fs::read_to_string(&config_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .map(|cfg| crate::mock::config_mock_nodes_from_json(&cfg))
+        .unwrap_or(0);
+    let env_nodes: i64 = std::env::var("RH_NODES")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    // node count: serial hardware count if found, else the mock-node count
+    // (max of MOCK_NODES and RH_NODES, floored at the startup minimum)
     let num_nodes: usize = match &hardware_opt {
         Some(hw) => hw.num_nodes(),
-        None => std::env::var("RH_NODES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
-            .max(8),
+        None => crate::mock::resolve_num_mock_nodes(config_mock_nodes, mock_nodes_min, env_nodes),
     };
 
     // mock mode: give every node a frequency so no seat sits disabled.
@@ -288,6 +297,7 @@ async fn main() {
         db: Arc::new(Mutex::new(conn)),
         race: Arc::new(Mutex::new(state::RaceState::new(num_nodes))),
         num_nodes: std::sync::atomic::AtomicUsize::new(num_nodes),
+        mock_nodes_min,
         io: std::sync::OnceLock::new(),
         info: ServerInfo {
             release_version: state::RELEASE_VERSION.to_string(),
