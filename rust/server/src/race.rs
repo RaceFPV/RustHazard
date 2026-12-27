@@ -455,6 +455,12 @@ pub fn register_lap_at(state: &SharedState, node_index: usize, now: f64) {
         }),
         None => serde_json::Value::Null,
     };
+    // Python RHRace.py: the RACE_LAP_RECORDED event args carry 'gap_info'
+    // (Results.get_gap_info(self._racecontext, node.index)) for the seat
+    // that just crossed.
+    let gap_info = crate::results::get_gap_info_for_state(state, node_index)
+        .map(|info| info.to_json())
+        .unwrap_or(serde_json::Value::Null);
     let args = json!({
         "node_index": node_index,
         "pilot_id": pilot_id,
@@ -462,6 +468,7 @@ pub fn register_lap_at(state: &SharedState, node_index: usize, now: f64) {
         "frequency": frequency,
         "peak_rssi": lap.as_ref().and_then(|l| l.peak_rssi).unwrap_or(0),
         "lap": lap_json,
+        "gap_info": gap_info,
     });
     // LED lap effects (RHRace.add_lap): the character handler reads the lap
     // and the leaderboard from the event args.
