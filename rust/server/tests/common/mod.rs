@@ -94,11 +94,21 @@ impl Drop for ServerHandle {
 pub fn free_port_pub() -> u16 { free_port() }
 
 fn free_port() -> u16 {
-    for _ in 0..50 {
+    // Tests in one binary spawn servers in parallel threads; the kernel can
+    // hand the just-released ephemeral port out twice, and the second server
+    // then dies at bind ("failed to bind port"). Never hand out a port twice.
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static USED_PORTS: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    let used = USED_PORTS.get_or_init(|| Mutex::new(HashSet::new()));
+    for _ in 0..200 {
         if let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) {
             let port = listener.local_addr().unwrap().port();
             drop(listener);
-            return port;
+            if used.lock().unwrap().insert(port) {
+                return port;
+            }
+            continue;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
