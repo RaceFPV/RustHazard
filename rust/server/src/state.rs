@@ -318,6 +318,15 @@ pub struct ServerInfo {
     pub json_api: i64,
 }
 
+/// One server UI message (RHUI.set_ui_message): shown in the settings-page
+/// server-message banner and pushed with `update_server_messages`.
+#[derive(Clone, Debug, Default)]
+pub struct UiMessage {
+    pub message: String,
+    pub header: Option<String>,
+    pub subclass: Option<String>,
+}
+
 /// Per-seat frequency scan (Python Node.set_scan_interval + the sweep in
 /// get_heartbeat_json). A scanner sweeps its node across a band by adding
 /// `interval` to the frequency on every heartbeat, wrapping at the band edges
@@ -348,6 +357,11 @@ pub struct AppState {
     /// GENERAL-section config items (Python keeps these in config.json; the
     /// Rust build holds runtime-set values here for Phase 1)
     pub config_items: Arc<Mutex<std::collections::HashMap<String, serde_json::Value>>>,
+    /// Server UI messages (RHUI.set_ui_message), keyed by main class in
+    /// insertion order
+    pub ui_messages: Mutex<Vec<(String, UiMessage)>>,
+    /// Serializes runtime serial-port open/close (server.py SERIAL_PORTS_LOCK)
+    pub serial_ports_lock: Mutex<()>,
     /// Per-seat scan state for the frequency-test page (one entry per node)
     pub scan: Mutex<Vec<ScanState>>,
     /// Mock-node simulation state (one entry per node)
@@ -417,6 +431,75 @@ impl AppState {
     #[allow(dead_code)] // hot-plug updates via set_node_count on add
     pub fn set_node_count(&self, n: usize) {
         self.num_nodes.store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Translates a server message with the current language (server.py __).
+    pub fn translate(&self, text: &str) -> String {
+        let lang = crate::phase3::current_language(&self.data_dir);
+        crate::phase3::translate(&crate::phase3::languages(), &lang, text)
+    }
+
+    /// Sets a server UI message (RHUI.set_ui_message).
+    pub fn set_ui_message(
+        &self,
+        mainclass: &str,
+        message: &str,
+        header: Option<&str>,
+        subclass: Option<&str>,
+    ) {
+        let item = UiMessage {
+            message: message.to_string(),
+            header: header.map(|h| h.to_string()),
+            subclass: subclass.map(|s| s.to_string()),
+        };
+        let mut messages = self.ui_messages.lock().unwrap();
+        if let Some((_, existing)) = messages.iter_mut().find(|(k, _)| k == mainclass) {
+            *existing = item;
+        } else {
+            messages.push((mainclass.to_string(), item));
+        }
+    }
+
+    pub fn is_ui_message_set(&self, mainclass: &str) -> bool {
+        self.ui_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(k, _)| k == mainclass)
+    }
+
+    pub fn clear_ui_message(&self, mainclass: &str) {
+        self.ui_messages
+            .lock()
+            .unwrap()
+            .retain(|(k, _)| k != mainclass);
+    }
+
+    /// RHUI.get_ui_server_messages_str: the server-message banner HTML.
+    pub fn ui_server_messages_str(&self) -> String {
+        let messages = self.ui_messages.lock().unwrap();
+        let mut out = String::new();
+        for (key, item) in messages.iter() {
+            let mut class = key.to_string();
+            if let Some(sub) = item.subclass.as_deref().filter(|s| !s.is_empty()) {
+                class.push_str(&format!(" {}-{}", key, sub));
+            }
+            if let Some(header) = item.header.as_deref().filter(|h| !h.is_empty()) {
+                class.push_str(&format!(" {}", header.to_lowercase()));
+            }
+            let mut msg = format!("<li class=\"{}\">", class);
+            if let Some(header) = item.header.as_deref().filter(|h| !h.is_empty()) {
+                msg.push_str(&format!("<strong>{}:</strong> ", header));
+            }
+            msg.push_str(&item.message);
+            msg.push_str("</li>");
+            out.push_str(&msg);
+        }
+        if out.is_empty() {
+            out
+        } else {
+            format!("<ul>{}</ul>", out)
+        }
     }
 }
 

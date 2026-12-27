@@ -92,6 +92,26 @@ mod plugin_delete_tests {
     }
 }
 
+/// The string ports of a SERIAL_PORTS config value (non-strings ignored).
+fn value_to_ports(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// True when two port lists contain the same strings (set comparison, as
+/// server.py's set(data['value'] or []) != set(old_serial_ports)).
+fn same_port_set(a: &[String], b: &[String]) -> bool {
+    let sa: std::collections::HashSet<&String> = a.iter().collect();
+    let sb: std::collections::HashSet<&String> = b.iter().collect();
+    sa == sb
+}
+
 pub fn register_handlers(io: SocketIo, state: SharedState) {
     io.ns("/", move |socket: SocketRef| {
         tracing::info!("socket connected: {}", socket.id);
@@ -3269,70 +3289,139 @@ fn register_export_import_handlers(socket: SocketRef, _state: SharedState) {
         broadcast(&state, "seat_data", payloads::build_seat_data(&state));
     });
 
-    socket.on("set_config", move |sock: SocketRef, data: Data<Value>, s: State<SharedState>| async move {
+    socket.on("set_config", move |sock: SocketRef, ack: AckSender, data: Data<Value>, s: State<SharedState>| async move {
         let state = s.0.clone();
             if !socket_authed(&sock, &state) { return; }
         let data = data.0;
-        if let (Some(section), Some(key), Some(value)) = (
-            data.get("section").and_then(|v| v.as_str()),
-            data.get("key").and_then(|v| v.as_str()),
-            data.get("value"),
-        ) {
-            // the RACE_START_DELAY_EXTRA_SECS value lives in config.json on Python;
-            // the Rust build keeps GENERAL items in an in-memory map for now
-            state.config_items.lock().unwrap().insert(
-                format!("{}_{}", section, key),
-                value.clone(),
-            );
-            crate::phase3::persist_config_item(&state.data_dir, section, key, value);
-            tracing::info!("post-write config MOCK_NODE_SIGNAL = {:?}",
-                crate::db::get_config_string(&state, "GENERAL", "MOCK_NODE_SIGNAL"));
-            // switch the mock signal provider immediately rather than waiting
-            // for the next mock tick to re-read the setting
-            // CONFIG_SET reloads the action list (EventActions hook)
-            state.actions_engine.load(&state.data_dir);
-            if section == "GENERAL" && key == "MOCK_NODE_SIGNAL" {
-                if let Some(v) = value.as_str() {
-                    // Switching provider clears each seat's RSSI and ends any
-                    // crossing in progress (MockInterface.clear_node_outputs).
-                    // Without this the last simulated reading stays frozen in
-                    // the heartbeat forever, because the NoSignal provider
-                    // never touches the mock state on read.
-                    let racing = state.race.lock().unwrap().race_status == RACE_STATUS_RACING;
-                    let now = monotonic();
-                    let ended: Vec<usize> = {
-                        let mut holder = state.mock_provider.lock().unwrap();
-                        *holder = (v.to_string(), crate::mock::provider_from_setting(v));
-                        let mut mock = state.mock.lock().unwrap();
-                        let mut ended = Vec::new();
-                        for (idx, node) in mock.iter_mut().enumerate() {
-                            node.current_rssi = 0;
-                            if node.crossing_flag {
-                                node.crossing_flag = false;
-                                if racing {
-                                    ended.push(idx);
-                                }
-                            }
-                        }
-                        ended
-                    };
-                    tracing::info!("Mock signal '{}' active", v);
-                    for idx in ended {
-                        crate::race::register_lap_at(&state, idx, now);
+        let (Some(section), Some(key), Some(value)) = (
+            data.get("section").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            data.get("key").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            data.get("value").cloned(),
+        ) else {
+            return;
+        };
+
+        // server.py on_set_config: serial-port changes are applied at runtime
+        // (set_serial_ports_config / apply_serial_ports_change) instead of
+        // only being persisted.
+        if section == "GENERAL" && key == "SERIAL_PORTS" {
+            let old_serial_ports = crate::fwupd::configured_serial_ports(&state);
+            let mut requested_ports = value_to_ports(&value);
+            if data.get("add_flag").map(json_truthy).unwrap_or(false) {
+                // given ports are added to the configured ones
+                let mut merged = old_serial_ports.clone();
+                for port in requested_ports {
+                    if !merged.iter().any(|p| p == &port) {
+                        merged.push(port);
                     }
                 }
+                requested_ports = merged;
             }
-            tracing::info!("config set: {}.{} = {}", section, key, value);
-            // Python asks for a restart when a startup-only item changed.
-            const RESTART_ITEMS: &[&str] = &[
-                "HTTP_PORT", "SERIAL_PORTS", "MOCK_NODES", "CORS_ALLOWED_HOSTS",
-                "ADMIN_SOCKET_AUTH", "DEBUG",
-            ];
-            if section == "GENERAL" && RESTART_ITEMS.contains(&key) {
-                broadcast(&state, "restart_required", Value::Null);
-            } else {
-                broadcast(&state, "restart_not_required", Value::Null);
+            let race_status = state.race.lock().unwrap().race_status;
+            if race_status != RACE_STATUS_READY
+                && !same_port_set(&requested_ports, &old_serial_ports)
+            {
+                tracing::info!(
+                    "Serial ports change rejected because a race is in progress or not yet saved"
+                );
+                let _ = ack.send(&json!({"rejected": "race"}));
+                return;
             }
+            let reply_state = state.clone();
+            let reply = tokio::task::spawn_blocking(move || {
+                let _guard = reply_state.serial_ports_lock.lock().unwrap();
+                // if the ports were changed while waiting (by another request)
+                // then make the requested change to the current ports
+                let current_ports = crate::fwupd::configured_serial_ports(&reply_state);
+                let (old_ports, new_ports) = crate::serial_ports::rebase_serial_ports_change(
+                    &old_serial_ports,
+                    &current_ports,
+                    &requested_ports,
+                );
+                let result = crate::serial_ports::set_serial_ports_config(
+                    &reply_state,
+                    &old_ports,
+                    &new_ports,
+                );
+                if result.restart {
+                    reply_state
+                        .restart_required
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    crate::socket::broadcast(&reply_state, "restart_required", Value::Null);
+                }
+                result.ack_reply()
+            })
+            .await
+            .unwrap_or_else(|_| {
+                json!({
+                    "attempted": [],
+                    "failed": [],
+                    "restart_ports": [],
+                    "esp32_ports": [],
+                    "denied_msgs": [],
+                    "error": true,
+                })
+            });
+            // CONFIG_SET reloads the action list (EventActions hook)
+            state.actions_engine.load(&state.data_dir);
+            let _ = ack.send(&reply);
+            return;
+        }
+
+        // the RACE_START_DELAY_EXTRA_SECS value lives in config.json on Python;
+        // the Rust build keeps GENERAL items in an in-memory map for now
+        state.config_items.lock().unwrap().insert(
+            format!("{}_{}", section, key),
+            value.clone(),
+        );
+        crate::phase3::persist_config_item(&state.data_dir, &section, &key, &value);
+        tracing::info!("post-write config MOCK_NODE_SIGNAL = {:?}",
+            crate::db::get_config_string(&state, "GENERAL", "MOCK_NODE_SIGNAL"));
+        // switch the mock signal provider immediately rather than waiting
+        // for the next mock tick to re-read the setting
+        // CONFIG_SET reloads the action list (EventActions hook)
+        state.actions_engine.load(&state.data_dir);
+        if section == "GENERAL" && key == "MOCK_NODE_SIGNAL" {
+            if let Some(v) = value.as_str() {
+                // Switching provider clears each seat's RSSI and ends any
+                // crossing in progress (MockInterface.clear_node_outputs).
+                // Without this the last simulated reading stays frozen in
+                // the heartbeat forever, because the NoSignal provider
+                // never touches the mock state on read.
+                let racing = state.race.lock().unwrap().race_status == RACE_STATUS_RACING;
+                let now = monotonic();
+                let ended: Vec<usize> = {
+                    let mut holder = state.mock_provider.lock().unwrap();
+                    *holder = (v.to_string(), crate::mock::provider_from_setting(v));
+                    let mut mock = state.mock.lock().unwrap();
+                    let mut ended = Vec::new();
+                    for (idx, node) in mock.iter_mut().enumerate() {
+                        node.current_rssi = 0;
+                        if node.crossing_flag {
+                            node.crossing_flag = false;
+                            if racing {
+                                ended.push(idx);
+                            }
+                        }
+                    }
+                    ended
+                };
+                tracing::info!("Mock signal '{}' active", v);
+                for idx in ended {
+                    crate::race::register_lap_at(&state, idx, now);
+                }
+            }
+        }
+        tracing::info!("config set: {}.{} = {}", section, key, value);
+        // Python asks for a restart when a startup-only item changed.
+        const RESTART_ITEMS: &[&str] = &[
+            "HTTP_PORT", "MOCK_NODES", "CORS_ALLOWED_HOSTS",
+            "ADMIN_SOCKET_AUTH", "DEBUG",
+        ];
+        if section == "GENERAL" && RESTART_ITEMS.contains(&key.as_str()) {
+            broadcast(&state, "restart_required", Value::Null);
+        } else {
+            broadcast(&state, "restart_not_required", Value::Null);
         }
         // note: set_config does not emit config_update; clients re-request
         // config via load_data (characterized behavior)

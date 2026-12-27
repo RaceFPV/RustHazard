@@ -245,7 +245,10 @@ async fn main() {
             .join(crate::serial::baud_cache_file_name())));
         let found = hw.num_nodes();
         tracing::info!("Found {} serial node(s)", found);
-        if found > 0 { Some(hw) } else { None }
+        // configured serial ports keep the interface even when no node is
+        // found (server.py _do_init_rh_interface keeps the RHInterface; the
+        // missing-port warning and the Select Nodes button depend on it)
+        Some(hw)
     };
 
     // node count: serial hardware count if found, else RH_NODES (min 8)
@@ -306,6 +309,8 @@ async fn main() {
             crate::mock::MockProvider::NoSignal,
         )),
         hardware: Mutex::new(None),
+        ui_messages: Mutex::new(Vec::new()),
+        serial_ports_lock: Mutex::new(()),
         scanner: crate::scanner::BandScanner::new(),
         led_manager,
         vrx_manager: crate::vrx::VRxControlManager::new(),
@@ -368,9 +373,12 @@ async fn main() {
             }
         }
         *state.hardware.lock().unwrap() = Some(hw);
+    }
 
-        // hardware update loop: poll lap stats / RSSI from real nodes at
-        // 50 Hz (RHInterface.update loop)
+    // hardware update loop: poll lap stats / RSSI from real nodes at 50 Hz
+    // (RHInterface.update loop). Runs even when no hardware was present at
+    // startup: a serial port can be added at runtime (set_config).
+    {
         let hw_state = state.clone();
         tokio::spawn(async move {
             loop {
@@ -382,7 +390,8 @@ async fn main() {
                     continue; // firmware update owns the serial ports
                 }
                 let now = state::monotonic();
-                if let Some(hw) = hw_state.hardware.lock().unwrap().as_mut() {
+                let mut guard = hw_state.hardware.lock().unwrap();
+                if let Some(hw) = guard.as_mut() {
                     hw.update(&hw_state, now);
                 }
             }
@@ -428,6 +437,12 @@ async fn main() {
     state.actions_engine.load(&data_dir);
 
     pages::set_state(state.clone());
+
+    // server.py _do_init_rh_interface: warn about configured serial ports
+    // that are missing at startup (warning + missing-port UI message)
+    if !serial_ports.is_empty() && state.node_count() == 0 {
+        crate::serial_ports::check_missing_serial_ports(&state, &serial_ports);
+    }
 
     // initialize the mock signal provider from the config file (once)
     {

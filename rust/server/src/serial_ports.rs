@@ -527,6 +527,520 @@ pub fn list_serial_ports(configured_ports: &[String], _open_ports: &HashMap<Stri
     })
 }
 
+
+// ---- runtime serial-port change flow ----
+// Port of src/server/server.py: set_serial_ports_config,
+// apply_serial_ports_change, update_missing_ports_message /
+// set_missing_ports_message / check_missing_serial_ports,
+// get_missing_serial_ports, apply_nodes_change (serial nodes part),
+// addNodesMsgStr / noNodesFoundMsgStr, plus the on_set_config overlap
+// re-basing used by the socket handler.
+
+use crate::state::{SharedState, RACE_STATUS_READY};
+
+/// Result of apply_serial_ports_change (server.py's returned dict; the
+/// 'restart' flag is internal and the rest goes back through the socket ack).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SerialPortsResult {
+    pub restart: bool,
+    pub attempted: Vec<String>,
+    pub failed: Vec<String>,
+    pub restart_ports: Vec<String>,
+    pub esp32_ports: Vec<String>,
+    pub denied_msgs: Vec<String>,
+    pub error: bool,
+}
+
+impl SerialPortsResult {
+    /// The ack reply payload for set_config (server.py on_set_config).
+    pub fn ack_reply(&self) -> Value {
+        json!({
+            "attempted": self.attempted,
+            "failed": self.failed,
+            "restart_ports": self.restart_ports,
+            "esp32_ports": self.esp32_ports,
+            "denied_msgs": self.denied_msgs,
+            "error": self.error,
+        })
+    }
+}
+
+/// Re-bases a requested serial-port change on the ports configured while a
+/// previous request was waiting (server.py on_set_config overlap handling).
+/// Returns (old_ports, new_ports) to apply.
+pub fn rebase_serial_ports_change(
+    old_ports: &[String],
+    current_ports: &[String],
+    requested: &[String],
+) -> (Vec<String>, Vec<String>) {
+    if current_ports == old_ports {
+        return (old_ports.to_vec(), requested.to_vec());
+    }
+    let removed: Vec<&String> = old_ports
+        .iter()
+        .filter(|p| !requested.contains(p))
+        .collect();
+    let mut value: Vec<String> = current_ports
+        .iter()
+        .filter(|p| !removed.contains(p))
+        .cloned()
+        .collect();
+    for port in requested {
+        if !old_ports.contains(port) && !current_ports.contains(port) {
+            value.push(port.clone());
+        }
+    }
+    (current_ports.to_vec(), value)
+}
+
+/// Ports in `added` that name the same device as a port that is already open
+/// and not being removed (apply_serial_ports_change's _norm_key check).
+pub fn duplicate_open_ports(added: &[String], open: &[String], removed: &[String]) -> Vec<String> {
+    let open_keys: Vec<String> = open
+        .iter()
+        .filter(|p| !removed.contains(p))
+        .map(|p| norm_key(p))
+        .collect();
+    added
+        .iter()
+        .filter(|p| open_keys.contains(&norm_key(p)))
+        .cloned()
+        .collect()
+}
+
+/// Splits the failed added ports into the permission-denied messages and the
+/// ESP32-module ports (apply_serial_ports_change's last block). `denied_msgs`
+/// is a list, one per denied port (getPortAccessDeniedMsg narrowing).
+pub fn classify_failed_ports(
+    failed_ports: &[String],
+    denied_fn: impl Fn(&str) -> Option<String>,
+    module_fn: impl Fn(&str) -> bool,
+) -> (Vec<String>, Vec<String>) {
+    let mut denied_ports: Vec<String> = Vec::new();
+    let mut denied_msgs: Vec<String> = Vec::new();
+    for port in failed_ports {
+        if let Some(msg) = denied_fn(port) {
+            denied_ports.push(port.clone());
+            denied_msgs.push(msg);
+        }
+    }
+    let esp32_ports = failed_ports
+        .iter()
+        .filter(|p| !denied_ports.contains(p) && module_fn(p))
+        .cloned()
+        .collect();
+    (denied_msgs, esp32_ports)
+}
+
+/// Filter behind get_missing_serial_ports: ports that are not open, are not
+/// the on-board UART of an S32_BPill timer, and are not present.
+pub fn missing_ports_filter(
+    ports: &[String],
+    open_ports: &[String],
+    s32_flag: bool,
+    port_present_fn: impl Fn(&str) -> bool,
+    onboard_fn: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    ports
+        .iter()
+        .filter(|port| {
+            !open_ports.contains(port)
+                && !((s32_flag && onboard_fn(port)) || port_present_fn(port))
+        })
+        .cloned()
+        .collect()
+}
+
+/// "add nodes using the Select Nodes function" (addNodesMsgStr).
+pub fn add_nodes_msg_str(state: &SharedState) -> String {
+    format!(
+        "{} <a href=\"#\" class=\"select-nodes-link\">{}</a> {}",
+        state.translate("add nodes using the"),
+        state.translate("Select Nodes"),
+        state.translate("function"),
+    )
+}
+
+/// "No receiver nodes found; add nodes using the Select Nodes function"
+/// (noNodesFoundMsgStr).
+pub fn no_nodes_found_msg_str(state: &SharedState) -> String {
+    format!(
+        "{}; {}",
+        state.translate("No receiver nodes found"),
+        add_nodes_msg_str(state)
+    )
+}
+
+/// RHUtils.is_S32_BPill_board: FORCE_S32_BPILL_FLAG in config or an STM32
+/// node board (the GPIO pin detection is not available in this port).
+fn is_s32_bpill_board(state: &SharedState) -> bool {
+    if let Some(v) = crate::db::get_config_value(state, "GENERAL", "FORCE_S32_BPILL_FLAG") {
+        if v.as_bool() == Some(true)
+            || v.as_str()
+                .map(|s| s.eq_ignore_ascii_case("true") || s == "1")
+                .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    let hw = state.hardware.lock().unwrap();
+    hw.as_ref()
+        .map(|h| {
+            h.nodes
+                .iter()
+                .any(|n| crate::scanner::is_s32_bpill_node(&n.firmware_proctype, n.feat_flags))
+        })
+        .unwrap_or(false)
+}
+
+/// get_missing_serial_ports: configured node ports that are missing, or have
+/// no node and are not present (a network port is not supported here). The
+/// lost-port warning set (check_lost_serial_ports.warned_ports) is not part
+/// of the Rust port yet.
+pub fn get_missing_serial_ports(
+    state: &SharedState,
+    ports: &[String],
+    wait_secs: f64,
+) -> Vec<String> {
+    let s32_flag = is_s32_bpill_board(state);
+    let open_ports: Vec<String> = {
+        let hw = state.hardware.lock().unwrap();
+        hw.as_ref()
+            .map(|h| h.get_serial_port_names())
+            .unwrap_or_default()
+    };
+    missing_ports_filter(
+        ports,
+        &open_ports,
+        s32_flag,
+        |port| port_present(port, wait_secs),
+        is_onboard_uart_port,
+    )
+}
+
+/// set_missing_ports_message: sets or clears the missing-port UI message
+/// (with the 'Select Nodes' link if there are no nodes).
+pub fn set_missing_ports_message(state: &SharedState, missing_ports: &[String]) {
+    if !missing_ports.is_empty() {
+        let mut msg_str = if missing_ports.len() == 1 {
+            state.translate("Port {0} cannot be accessed and may need to be reconnected")
+        } else {
+            state.translate("Ports {0} cannot be accessed and may need to be reconnected")
+        };
+        msg_str = msg_str.replace("{0}", &missing_ports.join(", "));
+        if state.node_count() == 0 {
+            msg_str.push_str(", ");
+            msg_str.push_str(&state.translate("or you may"));
+            msg_str.push(' ');
+            msg_str.push_str(&add_nodes_msg_str(state));
+        }
+        state.set_ui_message("node-port", &msg_str, Some("Warning"), Some("missing"));
+    } else {
+        state.clear_ui_message("node-port");
+    }
+}
+
+/// check_missing_serial_ports: logs and shows a warning for the configured
+/// node ports that are missing at startup; returns the missing ports.
+pub fn check_missing_serial_ports(state: &SharedState, ports: &[String]) -> Vec<String> {
+    let missing_ports =
+        get_missing_serial_ports(state, ports, crate::fwupd::ESP32_PORT_WAIT_SECS);
+    for port in &missing_ports {
+        tracing::warn!(
+            "Node port '{}' cannot be accessed and may need to be reconnected",
+            port
+        );
+    }
+    set_missing_ports_message(state, &missing_ports);
+    missing_ports
+}
+
+/// update_missing_ports_message: updates the missing-port UI message (if
+/// shown, or if 'set_flag') after the ports change.
+pub fn update_missing_ports_message(state: &SharedState, ports: &[String], set_flag: bool) {
+    if !(set_flag || state.is_ui_message_set("node-port")) {
+        return;
+    }
+    let missing_ports = get_missing_serial_ports(state, ports, 0.0);
+    set_missing_ports_message(state, &missing_ports);
+    if missing_ports.is_empty()
+        && state.node_count() == 0
+        && !state.is_ui_message_set("stm32")
+    {
+        state.set_ui_message(
+            "node",
+            &no_nodes_found_msg_str(state),
+            Some("Warning"),
+            Some("none"),
+        );
+    }
+    crate::socket::broadcast(
+        state,
+        "update_server_messages",
+        json!(state.ui_server_messages_str()),
+    );
+}
+
+/// apply_nodes_change: brings the seat state, node count and UI messages in
+/// line after nodes were added or removed at runtime (server.py
+/// apply_nodes_change, serial-node part).
+fn apply_nodes_change(
+    state: &SharedState,
+    removed_nodes: &[std::sync::Arc<crate::serial::SerialNode>],
+    new_nodes: &[std::sync::Arc<crate::serial::SerialNode>],
+    update_messages: &dyn Fn(&SharedState),
+) {
+    let new_count = state
+        .hardware
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|h| h.nodes.len())
+        .unwrap_or(0);
+    state.set_node_count(new_count);
+    {
+        let mut mock = state.mock.lock().unwrap();
+        mock.resize_with(new_count, crate::state::MockNodeState::new);
+    }
+    {
+        let mut scan = state.scan.lock().unwrap();
+        scan.resize_with(new_count, crate::state::ScanState::default);
+    }
+    {
+        let mut race = state.race.lock().unwrap();
+        // init_race_state: the current laps are reset for the new seat set
+        race.node_laps = vec![Vec::new(); new_count];
+        race.node_pilots = vec![None; new_count];
+    }
+    update_messages(state);
+    if new_count > 0 {
+        state.clear_ui_message("node");
+    } else if !(state.is_ui_message_set("stm32") || state.is_ui_message_set("node-port")) {
+        state.set_ui_message(
+            "node",
+            &no_nodes_found_msg_str(state),
+            Some("Warning"),
+            Some("none"),
+        );
+    }
+    crate::socket::broadcast(
+        state,
+        "node_data",
+        crate::payloads::build_node_data_live(state),
+    );
+    crate::socket::broadcast(
+        state,
+        "seat_data",
+        crate::payloads::build_seat_data(state),
+    );
+    crate::socket::emit_plugin_event(
+        state,
+        "nodesChange",
+        &json!({
+            "num_nodes": new_count,
+            "added": new_nodes.len(),
+            "removed": removed_nodes.len(),
+        }),
+    );
+}
+
+/// apply_serial_ports_change: opens added and closes removed serial ports
+/// without a server restart; returns a dict with 'restart' (True if a restart
+/// is still needed), 'attempted' (added ports that were tried), 'failed'
+/// (attempted ports that yielded no node), 'esp32_ports' (failed ports on
+/// ESP32 modules) and 'denied_msgs' (failed ports the process cannot open).
+pub fn apply_serial_ports_change(
+    state: &SharedState,
+    old_ports: &[String],
+    new_ports: &[String],
+) -> SerialPortsResult {
+    let old_ports: Vec<String> = old_ports.to_vec();
+    let new_ports: Vec<String> = new_ports.to_vec();
+    let mut configured_ports = new_ports.clone();
+
+    // Python's RHInterface object exists even when no port is configured;
+    // create the hardware interface here when the first port is added.
+    {
+        let mut guard = state.hardware.lock().unwrap();
+        if guard.is_none() {
+            if old_ports == new_ports {
+                return SerialPortsResult::default(); // restart: false
+            }
+            *guard = Some(crate::hardware::HardwareInterface::new(&[]));
+        }
+    }
+
+    let (open_ports, removed_ports, added_ports, dup_ports) = {
+        let guard = state.hardware.lock().unwrap();
+        let hw = guard.as_ref().unwrap();
+        let open_ports = hw.get_serial_port_names();
+        let removed_ports: Vec<String> = old_ports
+            .iter()
+            .filter(|p| !new_ports.contains(p) && open_ports.contains(p))
+            .cloned()
+            .collect();
+        let mut added_ports: Vec<String> = new_ports
+            .iter()
+            .filter(|p| !old_ports.contains(p) && !open_ports.contains(p))
+            .cloned()
+            .collect();
+        // an added port naming the same device as an open port (e.g.
+        // "/dev/serial0" for "/dev/ttyAMA0") is not opened
+        let dup_ports = duplicate_open_ports(&added_ports, &open_ports, &removed_ports);
+        if !dup_ports.is_empty() {
+            tracing::warn!(
+                "Serial port(s) {:?} not opened, as the same device is already in use",
+                dup_ports
+            );
+            added_ports.retain(|p| !dup_ports.contains(p));
+        }
+        (open_ports, removed_ports, added_ports, dup_ports)
+    };
+    let _ = open_ports;
+
+    if removed_ports.is_empty() && added_ports.is_empty() {
+        update_missing_ports_message(state, &new_ports, false);
+        return SerialPortsResult {
+            restart: false,
+            attempted: dup_ports.clone(),
+            failed: dup_ports,
+            ..Default::default()
+        };
+    }
+
+    let race_status = state.race.lock().unwrap().race_status;
+    if race_status != RACE_STATUS_READY {
+        tracing::info!(
+            "Race in progress or unsaved; serial port changes will be applied after restart"
+        );
+        return SerialPortsResult {
+            restart: true,
+            ..Default::default()
+        };
+    }
+
+    // stop the band scanner on a port that is about to be opened
+    state.scanner.release_ports(state, &added_ports);
+
+    let (removed_nodes, new_nodes) = {
+        let mut guard = state.hardware.lock().unwrap();
+        let hw = guard.as_mut().unwrap();
+        let removed_nodes = if removed_ports.is_empty() {
+            Vec::new()
+        } else {
+            hw.remove_serial_ports(&removed_ports)
+        };
+        // the fwupd serial object is cleared when its port is removed
+        // (RHInterface.remove_serial_ports)
+        if let Some(port) = crate::fwupd::port_name(state) {
+            if removed_ports
+                .iter()
+                .any(|p| norm_key(p) == norm_key(&port))
+            {
+                crate::fwupd::set_port(state, None);
+            }
+        }
+        let new_nodes = if added_ports.is_empty() {
+            Vec::new()
+        } else {
+            hw.add_serial_ports(state, &added_ports)
+        };
+        (removed_nodes, new_nodes)
+    };
+
+    let open_ports_now: Vec<String> = {
+        let guard = state.hardware.lock().unwrap();
+        guard
+            .as_ref()
+            .map(|h| h.get_serial_port_names())
+            .unwrap_or_default()
+    };
+    // (an added port that yielded no node is not reported as missing)
+    configured_ports = configured_ports
+        .iter()
+        .filter(|p| !added_ports.contains(p) || open_ports_now.contains(p))
+        .cloned()
+        .collect();
+    update_missing_ports_message(state, &configured_ports, false);
+
+    // a port opened as a node port is no longer selected for firmware update
+    // (check_serial_ports_appeared's clearFwupdSelection call)
+    if let Some(sel) = crate::fwupd::selection(state) {
+        if added_ports
+            .iter()
+            .any(|p| norm_key(p) == norm_key(&sel.port))
+            && open_ports_now.contains(&sel.port)
+        {
+            crate::fwupd::clear_selection(state);
+        }
+    }
+
+    if !removed_nodes.is_empty() || !new_nodes.is_empty() {
+        if !new_nodes.is_empty() {
+            // clear the "unable to communicate with node processor" warning
+            state.clear_ui_message("stm32");
+        }
+        apply_nodes_change(state, &removed_nodes, &new_nodes, &|s| {
+            update_missing_ports_message(s, &configured_ports, false);
+        });
+        tracing::info!(
+            "Serial ports changed (removed: {:?}, added: {:?}); {} node(s) removed, {} added, number of nodes now {}",
+            removed_ports,
+            added_ports,
+            removed_nodes.len(),
+            new_nodes.len(),
+            state.node_count()
+        );
+        crate::socket::broadcast(state, "refresh_page", Value::Null);
+    }
+    // (the persistent check_serial_ports_appeared seen_present tracking of
+    // failed ports is not ported)
+    let failed_ports: Vec<String> = added_ports
+        .iter()
+        .filter(|p| !open_ports_now.contains(p))
+        .cloned()
+        .collect();
+    let (denied_msgs, esp32_ports) = classify_failed_ports(
+        &failed_ports,
+        crate::fwupd::port_access_denied_msg,
+        crate::fwupd::is_module_port,
+    );
+    for msg in &denied_msgs {
+        tracing::warn!("{}", msg);
+    }
+
+    let mut attempted = added_ports.clone();
+    attempted.extend(dup_ports.iter().cloned());
+    let mut failed = failed_ports;
+    failed.extend(dup_ports.iter().cloned());
+    SerialPortsResult {
+        restart: false,
+        attempted,
+        failed,
+        restart_ports: Vec::new(),
+        esp32_ports,
+        denied_msgs,
+        error: false,
+    }
+}
+
+/// set_serial_ports_config: applies and saves the serial ports in 'new_ports';
+/// returns the result of apply_serial_ports_change (an added port that
+/// yielded no node is not put in the configuration).
+pub fn set_serial_ports_config(
+    state: &SharedState,
+    old_serial_ports: &[String],
+    new_ports: &[String],
+) -> SerialPortsResult {
+    let result = apply_serial_ports_change(state, old_serial_ports, new_ports);
+    let mut saved: Vec<String> = new_ports.to_vec();
+    if !result.failed.is_empty() {
+        saved.retain(|p| !result.failed.contains(p));
+    }
+    crate::fwupd::set_configured_serial_ports(state, &saved);
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -617,5 +1131,115 @@ mod tests {
     #[test]
     fn espressif_usb_port_is_false_for_a_missing_port() {
         assert!(!is_espressif_usb_port("/dev/rh-no-such-port", 0.0));
+    }
+}
+
+#[cfg(test)]
+mod port_change_tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn rebase_rebases_overlapping_serial_port_changes() {
+        // the four cases of src/tests/test_server.py::test_overlapping_serial_port_changes
+        // (configured ports, request while the other request is in flight -> new state)
+        // two adds via Select Nodes
+        assert_eq!(
+            rebase_serial_ports_change(&s(&[]), &s(&["COM5"]), &s(&["COM6"])),
+            (s(&["COM5"]), s(&["COM5", "COM6"]))
+        );
+        // via Advanced Settings
+        assert_eq!(
+            rebase_serial_ports_change(
+                &s(&["COM4"]),
+                &s(&["COM4", "COM5"]),
+                &s(&["COM4", "COM6"])
+            ),
+            (s(&["COM4", "COM5"]), s(&["COM4", "COM5", "COM6"]))
+        );
+        // add, then remove another
+        assert_eq!(
+            rebase_serial_ports_change(&s(&["COM4"]), &s(&["COM4", "COM5"]), &s(&[])),
+            (s(&["COM4", "COM5"]), s(&["COM5"]))
+        );
+        // the new port is appended after the ports already configured
+        assert_eq!(
+            rebase_serial_ports_change(
+                &s(&["COM4"]),
+                &s(&["COM5", "COM4"]),
+                &s(&["COM6", "COM4"])
+            ),
+            (s(&["COM5", "COM4"]), s(&["COM5", "COM4", "COM6"]))
+        );
+        // no overlapping change: the request is used as-is
+        assert_eq!(
+            rebase_serial_ports_change(&s(&["COM4"]), &s(&["COM4"]), &s(&["COM4", "COM5"])),
+            (s(&["COM4"]), s(&["COM4", "COM5"]))
+        );
+    }
+
+    #[test]
+    fn duplicate_open_ports_match_by_norm_key() {
+        let added = s(&["/dev/rh-dup", "/dev/rh-new"]);
+        let open = s(&["/dev/rh-dup", "/dev/rh-other"]);
+        assert_eq!(
+            duplicate_open_ports(&added, &open, &[]),
+            s(&["/dev/rh-dup"])
+        );
+        // a port that is being removed is not open for this comparison
+        assert!(duplicate_open_ports(&added, &open, &s(&["/dev/rh-dup"])).is_empty());
+        assert!(duplicate_open_ports(&s(&["/dev/rh-new"]), &open, &[]).is_empty());
+        // added ports that equal a kept port still match by the normalised
+        // key; the caller's port string is returned as given
+        assert_eq!(
+            duplicate_open_ports(&s(&[" /dev/rh-dup "]), &open, &[]),
+            s(&[" /dev/rh-dup "])
+        );
+    }
+
+    #[test]
+    fn denied_failed_ports_are_listed_without_esp32_candidates() {
+        let failed = s(&["/dev/denied", "/dev/esp32", "/dev/plain"]);
+        let denied = |port: &str| -> Option<String> {
+            if port == "/dev/denied" {
+                Some("Permission denied for serial port /dev/denied".to_string())
+            } else {
+                None
+            }
+        };
+        let is_module = |port: &str| port == "/dev/esp32";
+        let (denied_msgs, esp32_ports) = classify_failed_ports(&failed, denied, is_module);
+        assert_eq!(
+            denied_msgs,
+            vec!["Permission denied for serial port /dev/denied".to_string()]
+        );
+        assert_eq!(esp32_ports, vec!["/dev/esp32".to_string()]);
+        // no denial: an empty message list and no ESP32 module port
+        let (denied_msgs, esp32_ports) =
+            classify_failed_ports(&failed, |_| None, |_| false);
+        assert!(denied_msgs.is_empty());
+        assert!(esp32_ports.is_empty());
+    }
+
+    #[test]
+    fn missing_ports_filter_uses_open_ports_and_s32_onboard_uart() {
+        let ports = s(&["/dev/rh-open", "/dev/rh-missing", "/dev/serial0"]);
+        let open = s(&["/dev/rh-open"]);
+        let onboard = |p: &str| p == "/dev/serial0";
+        // off an S32_BPill both unopened ports are missing
+        assert_eq!(
+            missing_ports_filter(&ports, &open, false, |_| false, onboard),
+            s(&["/dev/rh-missing", "/dev/serial0"])
+        );
+        // the on-board UART of an S32_BPill is not reported missing
+        assert_eq!(
+            missing_ports_filter(&ports, &open, true, |_| false, onboard),
+            s(&["/dev/rh-missing"])
+        );
+        // present ports are never missing
+        assert!(missing_ports_filter(&ports, &open, false, |_| true, onboard).is_empty());
     }
 }

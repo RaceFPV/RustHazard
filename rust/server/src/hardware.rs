@@ -436,49 +436,7 @@ impl HardwareInterface {
                 }
             }
         }
-        for node in found {
-            let idx = self.nodes.len();
-            tracing::info!("Hot-plugged serial node {} at {} (API {}, fw {})",
-                idx + 1, node.port, node.api_level, node.firmware_version);
-            self.lap_stats_supported.push(node.api_level >= 13);
-            self.last_rssi.push(0);
-            self.last_crossing.push(false);
-            self.last_peak.push(0);
-            self.last_lap_id.push(-1);
-            self.server_crossing_active.push(false);
-            self.server_crossing_start.push(0.0);
-            self.cur_enter_at.push(node.enter_at_level);
-            self.cur_exit_at.push(node.exit_at_level);
-            self.read_fail_streak.push(0);
-            self.lap_check_pending.push(false);
-            self.restore_pending.push(false);
-            self.restored_count.push(0);
-            self.port_names.push(node.port.clone());
-            self.usb_ids.push(usb_identity(&node.port));
-            let arc = Arc::new(node);
-            // adopt the DB profile's frequency for the new seat
-            let dbf = crate::db::with_db(state, |conn| {
-                let pid = crate::db::current_profile_id(conn);
-                crate::db::profile_frequencies(conn, pid)
-                    .get(idx)
-                    .map(|(_, _, f)| *f)
-                    .unwrap_or(0)
-            });
-            // Always write the profile frequency: a freshly booted board
-            // sits on its firmware's default channels, and the in-memory value
-            // may already match the profile while the hardware does not.
-            // (That mismatch is why disable + set-channel "fixed" a replug.)
-            if dbf != 0 && !arc.set_frequency(dbf as u16) {
-                tracing::warn!(
-                    "Node {} failed register test applying its profile frequency; check RX SPI communications",
-                    idx + 1
-                );
-            }
-            let (enter, exit) = crate::autoadjust::node_levels(state, idx);
-            let _ = arc.write_enter_at_level(enter as u16);
-            let _ = arc.write_exit_at_level(exit as u16);
-            self.nodes.push(arc);
-        }
+        self.adopt_nodes(state, found);
         if self.nodes.len() > self.lap_stats_supported.len() {
             // keep the vectors consistent even on partial discovery
             self.pad_state_vectors();
@@ -493,6 +451,155 @@ impl HardwareInterface {
         // grow the seat count so the UI shows the new seats
         state.set_node_count(self.nodes.len());
         crate::socket::broadcast(state, "node_data", crate::payloads::build_node_data_live(state));
+    }
+
+    /// Names of the serial ports currently used by nodes (RHInterface
+    /// get_serial_port_names).
+    pub fn get_serial_port_names(&self) -> Vec<String> {
+        let mut ports: Vec<String> = Vec::new();
+        for node in &self.nodes {
+            if !ports.iter().any(|p| p == &node.port) {
+                ports.push(node.port.clone());
+            }
+        }
+        ports
+    }
+
+    /// Opens the given serial ports at runtime and returns the nodes found on
+    /// them (RHInterface.add_serial_ports; server.py apply_serial_ports_change).
+    pub fn add_serial_ports(
+        &mut self,
+        state: &SharedState,
+        ports: &[String],
+    ) -> Vec<Arc<SerialNode>> {
+        if ports.is_empty() {
+            return Vec::new();
+        }
+        let found = serial::discover_nodes(ports, None);
+        self.adopt_nodes(state, found)
+    }
+
+    /// Adopts discovered nodes into the interface: state vectors, profile
+    /// frequency and enter/exit levels (shared by hotplug_scan and
+    /// add_serial_ports).
+    fn adopt_nodes(
+        &mut self,
+        state: &SharedState,
+        found: Vec<SerialNode>,
+    ) -> Vec<Arc<SerialNode>> {
+        let mut adopted = Vec::new();
+        for mut node in found {
+            let idx = self.nodes.len();
+            node.node_index = idx;
+            if !self.port_names.iter().any(|p| p == &node.port) {
+                self.port_names.push(node.port.clone());
+            }
+            tracing::info!(
+                "Serial node {} at {} (API {}, fw {})",
+                idx + 1,
+                node.port,
+                node.api_level,
+                node.firmware_version
+            );
+            self.lap_stats_supported.push(node.api_level >= 13);
+            self.last_rssi.push(0);
+            self.last_crossing.push(false);
+            self.last_peak.push(0);
+            self.last_lap_id.push(-1);
+            self.server_crossing_active.push(false);
+            self.server_crossing_start.push(0.0);
+            self.cur_enter_at.push(node.enter_at_level);
+            self.cur_exit_at.push(node.exit_at_level);
+            self.read_fail_streak.push(0);
+            self.lap_check_pending.push(false);
+            self.restore_pending.push(false);
+            self.restored_count.push(0);
+            self.usb_ids.push(usb_identity(&node.port));
+            let arc = Arc::new(node);
+            // adopt the DB profile's frequency for the new seat
+            let dbf = crate::db::with_db(state, |conn| {
+                let pid = crate::db::current_profile_id(conn);
+                crate::db::profile_frequencies(conn, pid)
+                    .get(idx)
+                    .map(|(_, _, f)| *f)
+                    .unwrap_or(0)
+            });
+            // Always write the profile frequency: a freshly booted board
+            // sits on its firmware's default channels, and the in-memory value
+            // may already match the profile while the hardware does not.
+            if dbf != 0 && !arc.set_frequency(dbf as u16) {
+                tracing::warn!(
+                    "Node {} failed register test applying its profile frequency; check RX SPI communications",
+                    idx + 1
+                );
+            }
+            let (enter, exit) = crate::autoadjust::node_levels(state, idx);
+            let _ = arc.write_enter_at_level(enter as u16);
+            let _ = arc.write_exit_at_level(exit as u16);
+            self.nodes.push(arc.clone());
+            adopted.push(arc);
+        }
+        adopted
+    }
+
+    /// Closes the given serial ports at runtime and returns the nodes removed
+    /// with them (RHInterface.remove_serial_ports).
+    pub fn remove_serial_ports(&mut self, ports: &[String]) -> Vec<Arc<SerialNode>> {
+        let removed: Vec<usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| ports.contains(&node.port))
+            .map(|(idx, _)| idx)
+            .collect();
+        let removed_nodes: Vec<Arc<SerialNode>> = removed
+            .iter()
+            .map(|&idx| self.nodes[idx].clone())
+            .collect();
+        for node in &removed_nodes {
+            node.close_serial();
+        }
+        for &idx in removed.iter().rev() {
+            self.nodes.remove(idx);
+            self.remove_state_at(idx);
+        }
+        for port in ports {
+            self.port_names.retain(|p| p != port);
+        }
+        self.reindex_nodes();
+        removed_nodes
+    }
+
+    fn remove_state_at(&mut self, idx: usize) {
+        fn drop_at<T>(v: &mut Vec<T>, idx: usize) {
+            if idx < v.len() {
+                v.remove(idx);
+            }
+        }
+        drop_at(&mut self.lap_stats_supported, idx);
+        drop_at(&mut self.last_rssi, idx);
+        drop_at(&mut self.last_crossing, idx);
+        drop_at(&mut self.last_peak, idx);
+        drop_at(&mut self.last_lap_id, idx);
+        drop_at(&mut self.server_crossing_active, idx);
+        drop_at(&mut self.server_crossing_start, idx);
+        drop_at(&mut self.cur_enter_at, idx);
+        drop_at(&mut self.cur_exit_at, idx);
+        drop_at(&mut self.read_fail_streak, idx);
+        drop_at(&mut self.lap_check_pending, idx);
+        drop_at(&mut self.restore_pending, idx);
+        drop_at(&mut self.restored_count, idx);
+        drop_at(&mut self.usb_ids, idx);
+    }
+
+    fn reindex_nodes(&mut self) {
+        for (i, node) in self.nodes.iter_mut().enumerate() {
+            if node.node_index != i {
+                let mut copy = SerialNode::clone(node);
+                copy.node_index = i;
+                *node = Arc::new(copy);
+            }
+        }
     }
 
     fn pad_state_vectors(&mut self) {
