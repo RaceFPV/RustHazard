@@ -328,6 +328,7 @@ async fn main() {
         plugin_quickbuttons: std::sync::Mutex::new(Vec::new()),
         plugin_routes: std::sync::Mutex::new(Vec::new()),
         plugin_fields: std::sync::Mutex::new(Vec::new()),
+        ui_messages: Mutex::new(Vec::new()),
     });
 
     let (socketio_layer, io) = SocketIo::builder()
@@ -438,7 +439,11 @@ async fn main() {
     }
     socket::register_handlers(io, state.clone());
     // Python: update_server_messages pushes the UI banner text to every client
-    socket::broadcast(&state, "update_server_messages", json!(""));
+    socket::broadcast(
+        &state,
+        "update_server_messages",
+        json!(state.ui_server_messages_str()),
+    );
 
     // mock-node update loop at MOCK_UPDATE_INTERVAL (MockInterface.update),
     // and a separate fixed 0.5s heartbeat broadcast (heartbeat_thread_function)
@@ -465,16 +470,68 @@ async fn main() {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut hb_tick: u64 = 0;
+            let mut last_lost_check = state::monotonic();
             loop {
                 interval.tick().await;
+                // check if connection to a node port was lost or restored
+                // (server.check_lost_serial_ports, every LOST_PORT_CHECK_INTERVAL_SECS)
+                let now = state::monotonic();
+                if now - last_lost_check >= crate::hardware::LOST_PORT_CHECK_INTERVAL_SECS
+                    && !hb_state
+                        .bg_paused
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    last_lost_check = now;
+                    let check = match hb_state.hardware.lock().unwrap().as_mut() {
+                        Some(hw) => hw.check_lost_serial_ports(now),
+                        None => Default::default(),
+                    };
+                    if check.changed {
+                        // update the 'node-port' server message after the lost
+                        // set changed
+                        let configured = crate::fwupd::configured_serial_ports(&hb_state);
+                        crate::socket::update_missing_ports_message(
+                            &hb_state,
+                            &configured,
+                            true,
+                        );
+                    }
+                    for port in &check.reconnected_ports {
+                        crate::socket::broadcast(
+                            &hb_state,
+                            "node_port_reconnected",
+                            json!({"port": port}),
+                        );
+                    }
+                    for message in &check.messages {
+                        // sent only to browsers; no message event is triggered
+                        // (admin_only, like server.py's SOCKET_IO.emit)
+                        crate::socket::broadcast(
+                            &hb_state,
+                            "priority_message",
+                            json!({
+                                "message": message,
+                                "interrupt": false,
+                                "admin_only": true,
+                            }),
+                        );
+                    }
+                }
                 // a node held by the band scanner is not polled: its heartbeat
-                // RSSI is 0 and it is not crossing (RHInterface.get_heartbeat_json)
+                // RSSI is 0 and it is not crossing (RHInterface.get_heartbeat_json).
+                // A node on a port reported as lost is shown the same way
+                // (RHInterface.get_heartbeat_json override, lost_ports).
                 let scan_held: Vec<bool> = hb_state
                     .hardware
                     .lock()
                     .unwrap()
                     .as_ref()
-                    .map(|hw| hw.nodes.iter().map(|n| n.scan_hold()).collect())
+                    .map(|hw| {
+                        hw.nodes
+                            .iter()
+                            .map(|n| n.scan_hold() || hw.lost_ports.contains(&n.port))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let mut scan_steps: Vec<(usize, u16)> = Vec::new();
                 let payload = db::with_db(&hb_state, |conn| {

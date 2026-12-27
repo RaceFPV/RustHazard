@@ -210,6 +210,49 @@ impl MockNodeState {
     }
 }
 
+/// One server UI message (RHUI.set_ui_message item): shown in the
+/// server-messages banner on the settings page.
+#[derive(Debug, Clone)]
+pub struct UiMessage {
+    pub message: String,
+    pub header: Option<String>,
+    pub subclass: Option<String>,
+}
+
+/// RHUI.get_ui_server_messages_str: the messages formatted as the HTML list
+/// the pages insert into #server_messages (and receive via the
+/// 'update_server_messages' event).
+pub fn format_ui_server_messages(messages: &[(String, UiMessage)]) -> String {
+    let mut formatted = String::new();
+    for (key, item) in messages {
+        let mut class = key.clone();
+        if let Some(subclass) = &item.subclass {
+            if !subclass.is_empty() {
+                class.push_str(&format!(" {}-{}", key, subclass));
+            }
+        }
+        if let Some(header) = &item.header {
+            if !header.is_empty() {
+                class.push_str(&format!(" {}", header.to_lowercase()));
+            }
+        }
+        let mut message = format!("<li class=\"{}\">", class);
+        if let Some(header) = &item.header {
+            if !header.is_empty() {
+                message.push_str(&format!("<strong>{}:</strong> ", header));
+            }
+        }
+        message.push_str(&item.message);
+        message.push_str("</li>");
+        formatted.push_str(&message);
+    }
+    if formatted.is_empty() {
+        formatted
+    } else {
+        format!("<ul>{}</ul>", formatted)
+    }
+}
+
 /// Monotonic clock in seconds (comparable to Python's time.monotonic()).
 pub fn monotonic() -> f64 {
     use std::time::Instant;
@@ -406,6 +449,8 @@ pub struct AppState {
     pub plugin_quickbuttons: Mutex<Vec<serde_json::Value>>,
     /// HTTP routes plugins registered (ui.blueprint_add): domain, rule, methods.
     pub plugin_routes: Mutex<Vec<serde_json::Value>>,
+    /// Server UI messages (RHUI._UI_server_messages), in insertion order.
+    pub ui_messages: Mutex<Vec<(String, UiMessage)>>,
 }
 
 impl AppState {
@@ -418,9 +463,98 @@ impl AppState {
     pub fn set_node_count(&self, n: usize) {
         self.num_nodes.store(n, std::sync::atomic::Ordering::Relaxed);
     }
+
+    /// RHUI.set_ui_message: stores a message for the server-message banner.
+    /// The header is translated with the current language, as Python's
+    /// language.__(header) does.
+    pub fn set_ui_message(
+        &self,
+        mainclass: &str,
+        message: &str,
+        header: Option<&str>,
+        subclass: Option<&str>,
+    ) {
+        let header = header.map(|h| {
+            let lang = crate::phase3::current_language(&self.data_dir);
+            crate::phase3::translate(&crate::phase3::languages(), &lang, h)
+        });
+        let item = UiMessage {
+            message: message.to_string(),
+            header,
+            subclass: subclass.map(|s| s.to_string()),
+        };
+        let mut messages = self.ui_messages.lock().unwrap();
+        if let Some((_, existing)) = messages.iter_mut().find(|(k, _)| k == mainclass) {
+            *existing = item;
+        } else {
+            messages.push((mainclass.to_string(), item));
+        }
+    }
+
+    /// RHUI.clear_ui_message.
+    pub fn clear_ui_message(&self, mainclass: &str) {
+        self.ui_messages
+            .lock()
+            .unwrap()
+            .retain(|(k, _)| k != mainclass);
+    }
+
+    /// RHUI.is_ui_message_set.
+    pub fn is_ui_message_set(&self, mainclass: &str) -> bool {
+        self.ui_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(k, _)| k == mainclass)
+    }
+
+    /// RHUI.get_ui_server_messages_str.
+    pub fn ui_server_messages_str(&self) -> String {
+        let messages = self.ui_messages.lock().unwrap();
+        format_ui_server_messages(&messages)
+    }
 }
 
 pub type SharedState = Arc<AppState>;
 
 /// The release version string reported to clients and cluster peers.
 pub const RELEASE_VERSION: &str = "4.6.0-beta.2-rust";
+
+#[cfg(test)]
+mod ui_message_tests {
+    use super::*;
+
+    #[test]
+    fn ui_server_message_html_matches_python() {
+        // RHUI.get_ui_server_messages_str: class="<key> <key>-<subclass>
+        // <header lower>" and "<strong>Header:</strong> message" in a <ul>
+        let messages = vec![(
+            "node-port".to_string(),
+            UiMessage {
+                message: "Port COM5 cannot be accessed and may need to be reconnected"
+                    .to_string(),
+                header: Some("Warning".to_string()),
+                subclass: Some("missing".to_string()),
+            },
+        )];
+        assert_eq!(
+            format_ui_server_messages(&messages),
+            "<ul><li class=\"node-port node-port-missing warning\"><strong>Warning:</strong> \
+             Port COM5 cannot be accessed and may need to be reconnected</li></ul>"
+        );
+        assert_eq!(format_ui_server_messages(&[]), "");
+        // no subclass, no header
+        let plain = vec![(
+            "node".to_string(),
+            UiMessage {
+                message: "No receiver nodes found".to_string(),
+                header: None,
+                subclass: None,
+            },
+        )];
+        assert_eq!(
+            format_ui_server_messages(&plain),
+            "<ul><li class=\"node\">No receiver nodes found</li></ul>"
+        );
+    }
+}

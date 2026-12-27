@@ -3590,6 +3590,118 @@ pub fn emit_priority_message(state: &SharedState, message: &str, interrupt: bool
 }
 
 
+/// server.get_missing_serial_ports: which of the given node ports were lost,
+/// or have no node and are not present.  The port of an S32_BPill (on-board
+/// UART) is only included if lost; the S32_BPill board flag is not modelled
+/// in the Rust build, so an onboard UART is treated like any other port.
+/// Network (URL) serial ports are not supported by the Rust serial layer;
+/// a 'scheme://' URL counts as missing, as url_port.is_url_port does.
+fn get_missing_serial_ports(
+    state: &SharedState,
+    ports: &[String],
+    wait_secs: f64,
+) -> Vec<String> {
+    let (open_ports, lost_ports) = {
+        let hw = state.hardware.lock().unwrap();
+        match hw.as_ref() {
+            Some(hw) => (hw.get_serial_port_names(), hw.lost_ports.clone()),
+            None => (
+                std::collections::HashSet::new(),
+                std::collections::HashSet::new(),
+            ),
+        }
+    };
+    let s32_flag = false;
+    ports
+        .iter()
+        .filter(|port| {
+            lost_ports.contains(*port)
+                || (!open_ports.contains(*port)
+                    && (port.contains("://")
+                        || !((s32_flag && crate::serial_ports::is_onboard_uart_port(port))
+                            || crate::serial_ports::port_present(port, wait_secs))))
+        })
+        .cloned()
+        .collect()
+}
+
+/// server.set_missing_ports_message: sets or clears the missing-port UI
+/// message (with the 'Select Nodes' link if there are no nodes).
+pub fn set_missing_ports_message(state: &SharedState, missing_ports: &[String]) {
+    if missing_ports.is_empty() {
+        state.clear_ui_message("node-port");
+        return;
+    }
+    let lang = crate::phase3::current_language(&state.data_dir);
+    let languages = crate::phase3::languages();
+    let template = if missing_ports.len() == 1 {
+        crate::phase3::translate(
+            &languages,
+            &lang,
+            "Port {0} cannot be accessed and may need to be reconnected",
+        )
+    } else {
+        crate::phase3::translate(
+            &languages,
+            &lang,
+            "Ports {0} cannot be accessed and may need to be reconnected",
+        )
+    };
+    let mut msg = template.replace("{0}", &missing_ports.join(", "));
+    if state.node_count() == 0 {
+        msg.push_str(", or you may ");
+        msg.push_str(&crate::phase3::translate(
+            &languages,
+            &lang,
+            "add nodes using the",
+        ));
+        msg.push_str(" <a href=\"#\" class=\"select-nodes-link\">");
+        msg.push_str(&crate::phase3::translate(&languages, &lang, "Select Nodes"));
+        msg.push_str("</a> ");
+        msg.push_str(&crate::phase3::translate(&languages, &lang, "function"));
+    }
+    state.set_ui_message("node-port", &msg, Some("Warning"), Some("missing"));
+}
+
+/// server.update_missing_ports_message: updates the missing-port UI message
+/// (if shown, or if 'set_flag') after the ports change, and broadcasts the
+/// new server messages to the pages.
+pub fn update_missing_ports_message(state: &SharedState, ports: &[String], set_flag: bool) {
+    if !(set_flag || state.is_ui_message_set("node-port")) {
+        return;
+    }
+    let missing_ports = get_missing_serial_ports(state, ports, 0.0);
+    set_missing_ports_message(state, &missing_ports);
+    if missing_ports.is_empty()
+        && state.node_count() == 0
+        && !state.is_ui_message_set("stm32")
+    {
+        // noNodesFoundMsgStr(): the Select Nodes link is added when there
+        // are no receiver nodes (server.apply_nodes_change / _do_init)
+        let lang = crate::phase3::current_language(&state.data_dir);
+        let languages = crate::phase3::languages();
+        let mut msg = format!(
+            "{}; ",
+            crate::phase3::translate(&languages, &lang, "No receiver nodes found")
+        );
+        msg.push_str(&crate::phase3::translate(
+            &languages,
+            &lang,
+            "add nodes using the",
+        ));
+        msg.push_str(" <a href=\"#\" class=\"select-nodes-link\">");
+        msg.push_str(&crate::phase3::translate(&languages, &lang, "Select Nodes"));
+        msg.push_str("</a> ");
+        msg.push_str(&crate::phase3::translate(&languages, &lang, "function"));
+        state.set_ui_message("node", &msg, Some("Warning"), Some("none"));
+    }
+    broadcast(
+        state,
+        "update_server_messages",
+        json!(state.ui_server_messages_str()),
+    );
+}
+
 fn row_to_json(row: &rusqlite::Row<'_>) -> Value {
     let mut obj = Map::new();
     for (idx, col) in row.as_ref().column_names().iter().enumerate() {
@@ -4229,12 +4341,13 @@ fn register_scanner_handlers(socket: &SocketRef, _state: SharedState) {
     );
 }
 
-/// Ports the timer has open for nodes, as {port: connected} (the firmware
-/// update flow only lists them; no network ports are supported here).
+/// Ports the timer has open for nodes, as {port: connected}
+/// (RHInterface.get_open_serial_ports; the firmware update flow only lists
+/// them; no network ports are supported here).
 fn open_serial_port_map(state: &SharedState) -> std::collections::HashMap<String, bool> {
     let hw = state.hardware.lock().unwrap();
     hw.as_ref()
-        .map(|hw| hw.nodes.iter().map(|n| (n.port.clone(), true)).collect())
+        .map(|hw| hw.get_open_serial_ports())
         .unwrap_or_default()
 }
 
@@ -4658,7 +4771,7 @@ fn register_fwupd_handlers(socket: SocketRef, _state: SharedState) {
                             if crate::serial_ports::norm_key(&node.port) == key {
                                 found = true;
                                 seats.push(idx + 1);
-                                if iface.read_fail_streak.get(idx).copied().unwrap_or(0) >= 10 {
+                                if node.reopen_pending() {
                                     responding = false;
                                 }
                             }

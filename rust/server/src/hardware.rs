@@ -11,6 +11,7 @@ use crate::race as race_ops;
 use crate::serial::{self, SerialNode};
 use crate::state::*;
 use serde_json::json;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::info;
 
@@ -48,10 +49,60 @@ pub struct HardwareInterface {
     /// last serial reopen_count seen per node (node.rh_restored_count):
     /// a change means the board restarted and its settings must be restored
     restored_count: Vec<u32>,
+    /// ports reported as lost (RHInterface.lost_ports); their nodes are
+    /// displayed with zero RSSI and are not crossing
+    pub lost_ports: HashSet<String>,
+    /// port -> monotonic time first seen lost
+    /// (server.check_lost_serial_ports.lost_times)
+    lost_times: HashMap<String, f64>,
+    /// lost ports that were warned about
+    /// (server.check_lost_serial_ports.warned_ports)
+    warned_ports: HashSet<String>,
 }
 
 /// consecutive failed update passes before attempting a port reopen
 const REOPEN_AFTER_FAILS: u32 = 10;
+/// LOST_PORT_WARN_SECS: time a node port is lost before warning and
+/// displaying zero RSSI (server.py)
+pub const LOST_PORT_WARN_SECS: f64 = 3.0;
+/// LOST_PORT_CHECK_INTERVAL_SECS: how often lost ports are checked (server.py)
+pub const LOST_PORT_CHECK_INTERVAL_SECS: f64 = 1.0;
+
+/// Result of one check_lost_serial_ports pass.
+#[derive(Default)]
+pub struct LostPortCheck {
+    /// the lost-port set changed (update the node-port UI message)
+    pub changed: bool,
+    /// reconnected ports, for the 'node_port_reconnected' event
+    pub reconnected_ports: Vec<String>,
+    /// priority_message texts to broadcast (lost and reconnected)
+    pub messages: Vec<String>,
+}
+
+/// server.get_port_seats_str: text for a seat list, such as " (seats 1-8)"
+/// or " (seats 1, 3)"; blank when there are no seats.  Two seats are always
+/// listed individually; three or more consecutive seats collapse to a range.
+pub fn port_seats_str(seats: &[usize]) -> String {
+    if seats.is_empty() {
+        return String::new();
+    }
+    let mut seats = seats.to_vec();
+    seats.sort_unstable();
+    let seats_str = if seats.len() > 2 && seats[seats.len() - 1] - seats[0] == seats.len() - 1 {
+        format!("{}-{}", seats[0], seats[seats.len() - 1])
+    } else {
+        seats
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        " ({} {})",
+        if seats.len() == 1 { "seat" } else { "seats" },
+        seats_str
+    )
+}
 
 /// Identity of the physical USB device behind a serial port.  On Windows the
 /// USB descriptor (VID/PID/serial) is the only stable identity: COM names
@@ -153,6 +204,9 @@ impl HardwareInterface {
             read_fail_streak: Vec::new(),
             lap_check_pending: Vec::new(),
             restored_count: Vec::new(),
+            lost_ports: HashSet::new(),
+            lost_times: HashMap::new(),
+            warned_ports: HashSet::new(),
         }
     }
 
@@ -189,6 +243,9 @@ impl HardwareInterface {
         self.lap_check_pending = vec![false; n];
         self.restore_pending = vec![false; n];
         self.restored_count = vec![0; n];
+        self.lost_ports.clear();
+        self.lost_times.clear();
+        self.warned_ports.clear();
         self.usb_ids = self.nodes.iter().map(|nd| usb_identity(&nd.port)).collect();
     }
 
@@ -254,6 +311,120 @@ impl HardwareInterface {
         }
     }
 
+    /// RHInterface.get_serial_port_names: names of the serial ports currently
+    /// used by nodes.
+    pub fn get_serial_port_names(&self) -> HashSet<String> {
+        self.nodes.iter().map(|n| n.port.clone()).collect()
+    }
+
+    /// RHInterface.get_open_serial_ports: {port: connected} for the ports
+    /// used by nodes (connected is False for a lost port).
+    pub fn get_open_serial_ports(&self) -> HashMap<String, bool> {
+        let mut ports = HashMap::new();
+        for node in &self.nodes {
+            ports.insert(node.port.clone(), !node.reopen_pending());
+        }
+        ports
+    }
+
+    /// RHInterface.set_lost_ports: the serial ports reported as lost; their
+    /// nodes are displayed with zero RSSI and are not crossing.
+    pub fn set_lost_ports(&mut self, ports: impl IntoIterator<Item = String>) {
+        self.lost_ports = ports.into_iter().collect();
+    }
+
+    /// RHInterface.is_port_restored: True if the given (open) serial port is
+    /// ready for use: not being reopened, and with node settings restored
+    /// after a reconnect.
+    pub fn is_port_restored(&self, port: &str) -> bool {
+        let mut any_node = false;
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if node.port != port {
+                continue;
+            }
+            any_node = true;
+            let restored = self.restored_count.get(idx).copied().unwrap_or(0);
+            if !node.reopen_pending() && node.reopen_count() == restored {
+                return true;
+            }
+        }
+        !any_node
+    }
+
+    /// server.get_port_seats_str: text for the seats of the nodes on the
+    /// given port, such as " (seats 1-8)" (blank if none).
+    pub fn get_port_seats_str(&self, port: &str) -> String {
+        let seats: Vec<usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.port == port)
+            .map(|(idx, _)| idx + 1)
+            .collect();
+        port_seats_str(&seats)
+    }
+
+    /// server.check_lost_serial_ports: warns when the connection to a node
+    /// port is lost (e.g. USB node unplugged) and notifies when it is
+    /// restored.  'lost_ports' is updated when the lost set changed.
+    pub fn check_lost_serial_ports(&mut self, now: f64) -> LostPortCheck {
+        let port_status = self.get_open_serial_ports();
+        let mut result = LostPortCheck::default();
+        let mut tracked_ports: Vec<String> = self.lost_times.keys().cloned().collect();
+        tracked_ports.sort();
+        for port in tracked_ports {
+            // ports removed or reconnected
+            if port_status.get(&port).copied().unwrap_or(true) {
+                if self.warned_ports.contains(&port)
+                    && port_status.contains_key(&port)
+                    && !self.is_port_restored(&port)
+                {
+                    continue; // reconnected, but node settings not yet restored
+                }
+                self.lost_times.remove(&port);
+                if self.warned_ports.remove(&port) {
+                    result.changed = true;
+                    if port_status.contains_key(&port) {
+                        tracing::info!("Node port '{}' reconnected", port);
+                        result
+                            .messages
+                            .push(format!("Node port '{}' reconnected", port));
+                        result.reconnected_ports.push(port);
+                    }
+                }
+            }
+        }
+        let mut ports: Vec<String> = port_status.keys().cloned().collect();
+        ports.sort();
+        for port in ports {
+            let connected = port_status[&port];
+            if connected || self.warned_ports.contains(&port) {
+                continue;
+            }
+            let lost_since = *self.lost_times.entry(port.clone()).or_insert(now);
+            if now - lost_since >= LOST_PORT_WARN_SECS {
+                self.warned_ports.insert(port.clone());
+                result.changed = true;
+                let seats_str = self.get_port_seats_str(&port);
+                tracing::warn!(
+                    "Lost connection to node port '{}'{}; it may need to be reconnected",
+                    port,
+                    seats_str
+                );
+                result.messages.push(format!(
+                    "Lost connection to node port '{}'{}; it may need to be reconnected",
+                    port, seats_str
+                ));
+            }
+        }
+        if result.changed {
+            // nodes on lost ports are displayed with zero RSSI
+            let warned = self.warned_ports.clone();
+            self.set_lost_ports(warned);
+        }
+        result
+    }
+
     /// One update pass over all hardware nodes.
     pub fn update(&mut self, state: &SharedState, now: f64) {
         let (racing, race_status) = {
@@ -272,10 +443,12 @@ impl HardwareInterface {
             }
 
             // serial reopen_count changed: the board restarted (a module reboot
-            // marks it via set_restarted), so restore its node settings once it
-            // answers again (_check_restore_node_settings)
+            // marks it via set_restarted), or a lost port was reopened, so
+            // restore its node settings once it answers again
+            // (_check_restore_node_settings).  restored_count is advanced only
+            // when the restore succeeded, so is_port_restored stays false
+            // until the node is fully back.
             if self.restored_count.get(idx).copied().unwrap_or(0) != node.reopen_count() {
-                self.restored_count[idx] = node.reopen_count();
                 self.lap_check_pending[idx] = true;
                 self.restore_pending[idx] = true;
             }
@@ -299,24 +472,30 @@ impl HardwareInterface {
                             .unwrap_or(0)
                     });
                     if want > 0 && !node.set_frequency(want as u16) {
+                        // keep the restore pending: try again on the next pass
                         tracing::warn!(
                             "Node {} failed to take its profile frequency {} after reopen",
                             idx + 1,
                             want
                         );
+                    } else {
+                        let (e, x) = crate::autoadjust::node_levels(state, idx);
+                        self.cur_enter_at[idx] = e;
+                        self.cur_exit_at[idx] = x;
+                        let _ = node.write_enter_at_level(e as u16);
+                        let _ = node.write_exit_at_level(x as u16);
+                        self.restore_pending[idx] = false;
+                        // node.rh_restored_count = reopen_count
+                        // (RHInterface._check_restore_node_settings):
+                        // is_port_restored becomes true only now
+                        self.restored_count[idx] = node.reopen_count();
+                        self.port_reopen_backoff.remove(&node.port);
+                        tracing::info!(
+                            "Node {} answered after reopen; frequency {} and levels restored",
+                            idx + 1,
+                            want
+                        );
                     }
-                    let (e, x) = crate::autoadjust::node_levels(state, idx);
-                    self.cur_enter_at[idx] = e;
-                    self.cur_exit_at[idx] = x;
-                    let _ = node.write_enter_at_level(e as u16);
-                    let _ = node.write_exit_at_level(x as u16);
-                    self.restore_pending[idx] = false;
-                    self.port_reopen_backoff.remove(&node.port);
-                    tracing::info!(
-                        "Node {} answered after reopen; frequency {} and levels restored",
-                        idx + 1,
-                        want
-                    );
                 }
             }
 
@@ -521,6 +700,9 @@ impl HardwareInterface {
         if idx >= self.read_fail_streak.len() {
             return;
         }
+        // serial_node.handle_port_error: a read error marks the port lost
+        // (rh_reopen_pending) until it is reopened
+        node.set_reopen_pending(true);
         self.read_fail_streak[idx] += 1;
         if self.read_fail_streak[idx] < REOPEN_AFTER_FAILS {
             return;
@@ -612,13 +794,15 @@ impl HardwareInterface {
         &mut self,
         state: &SharedState,
         idx: usize,
-        _node: &SerialNode,
+        node: &SerialNode,
         stats: crate::serial::LapStats,
         racing: bool,
         race_status: i64,
         now: f64,
     ) {
         self.read_fail_streak[idx] = 0;
+        // a successful read clears the lost-port state (the port answers)
+        node.set_reopen_pending(false);
 
         // node restarted while the port was down: resync the lap counter
         // without recording a pass (rh_lap_check_pending in Python)
@@ -669,7 +853,7 @@ impl HardwareInterface {
             m.debug_pass_count += 1;
             // peak/nadir history events feed the calibration engine
             // (api < 18 nodes report no history; DONE races record none)
-            if _node.api_level >= 18 && race_status != RACE_STATUS_DONE {
+            if node.api_level >= 18 && race_status != RACE_STATUS_DONE {
                 m.history_add_pn(
                     now,
                     stats.pn_peak_rssi,
@@ -705,6 +889,8 @@ impl HardwareInterface {
             }
         };
         self.read_fail_streak[idx] = 0;
+        // a successful read clears the lost-port state (the port answers)
+        node.set_reopen_pending(false);
 
         let enter_at = self.cur_enter_at.get(idx).copied().unwrap_or(node.enter_at_level);
         let exit_at = self.cur_exit_at.get(idx).copied().unwrap_or(node.exit_at_level);
@@ -744,5 +930,163 @@ impl HardwareInterface {
                 m.pass_nadir_rssi = if !self.server_crossing_active[idx] { rssi } else { m.pass_nadir_rssi };
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod lost_port_tests {
+    use super::*;
+
+    fn iface_with_nodes(nodes: Vec<SerialNode>) -> HardwareInterface {
+        let n = nodes.len();
+        let mut hw = HardwareInterface::new(&["/dev/ttyTEST".to_string()]);
+        hw.lap_stats_supported = vec![true; n];
+        hw.last_rssi = vec![0; n];
+        hw.last_crossing = vec![false; n];
+        hw.last_peak = vec![0; n];
+        hw.last_lap_id = vec![-1; n];
+        hw.server_crossing_active = vec![false; n];
+        hw.server_crossing_start = vec![0.0; n];
+        hw.cur_enter_at = vec![0; n];
+        hw.cur_exit_at = vec![0; n];
+        hw.read_fail_streak = vec![0; n];
+        hw.lap_check_pending = vec![false; n];
+        hw.restore_pending = vec![false; n];
+        hw.restored_count = vec![0; n];
+        hw.nodes = nodes.into_iter().map(Arc::new).collect();
+        hw
+    }
+
+    #[test]
+    fn seat_list_format_matches_python() {
+        // get_port_seats_str: two seats are listed individually, three or
+        // more consecutive seats collapse to a range
+        assert_eq!(port_seats_str(&[]), "");
+        assert_eq!(port_seats_str(&[1]), " (seat 1)");
+        assert_eq!(port_seats_str(&[1, 2]), " (seats 1, 2)");
+        assert_eq!(port_seats_str(&[1, 3]), " (seats 1, 3)");
+        assert_eq!(port_seats_str(&[1, 2, 4]), " (seats 1, 2, 4)");
+        assert_eq!(port_seats_str(&[1, 2, 3]), " (seats 1-3)");
+        assert_eq!(port_seats_str(&[1, 2, 3, 4, 5, 6, 7, 8]), " (seats 1-8)");
+        assert_eq!(port_seats_str(&[2, 3, 4]), " (seats 2-4)");
+        // unsorted input is sorted first (Python sorted(...))
+        assert_eq!(port_seats_str(&[3, 1]), " (seats 1, 3)");
+    }
+
+    #[test]
+    fn lost_port_lifecycle() {
+        let node = SerialNode::test_node("/dev/ttyA", 36);
+        let mut hw = iface_with_nodes(vec![node.clone()]);
+        assert!(hw.is_port_restored("/dev/ttyA"));
+        assert!(hw.is_port_restored("/dev/not-a-node-port"));
+        assert_eq!(hw.get_port_seats_str("/dev/ttyA"), " (seat 1)");
+        assert_eq!(hw.get_port_seats_str("/dev/not-a-node-port"), "");
+        assert_eq!(hw.get_open_serial_ports().get("/dev/ttyA"), Some(&true));
+
+        // healthy port: no warning
+        let check = hw.check_lost_serial_ports(100.0);
+        assert!(!check.changed);
+        assert!(check.messages.is_empty());
+
+        // a read failure marks the port lost (rh_reopen_pending)
+        hw.handle_read_failure(0, &node);
+        assert!(node.reopen_pending());
+        assert!(!hw.is_port_restored("/dev/ttyA"));
+        assert_eq!(hw.get_open_serial_ports().get("/dev/ttyA"), Some(&false));
+
+        // under LOST_PORT_WARN_SECS: no warning, lost_ports not set yet
+        let check = hw.check_lost_serial_ports(101.0);
+        assert!(!check.changed);
+        assert!(check.messages.is_empty());
+        assert!(hw.lost_ports.is_empty());
+
+        // after LOST_PORT_WARN_SECS: one warning, RSSI zeroing set
+        let check = hw.check_lost_serial_ports(104.0);
+        assert!(check.changed);
+        assert_eq!(
+            check.messages,
+            vec!["Lost connection to node port '/dev/ttyA' (seat 1); it may need to be reconnected"]
+        );
+        assert!(hw.lost_ports.contains("/dev/ttyA"));
+        // repeated checks do not repeat the warning
+        let check = hw.check_lost_serial_ports(105.0);
+        assert!(!check.changed);
+        assert!(check.messages.is_empty());
+
+        // reopened: pending cleared, reopen_count bumped, but settings not yet
+        // restored -> not restored yet and no reconnected message
+        node.set_reopen_pending(false);
+        node.set_test_reopen_count(1);
+        let check = hw.check_lost_serial_ports(106.0);
+        assert!(!check.changed);
+        assert!(check.messages.is_empty());
+        assert!(!hw.is_port_restored("/dev/ttyA"));
+        assert!(hw.lost_ports.contains("/dev/ttyA"));
+
+        // settings restored (rh_restored_count = reopen_count): the port is
+        // restored and the reconnected message is emitted
+        hw.restored_count[0] = 1;
+        assert!(hw.is_port_restored("/dev/ttyA"));
+        let check = hw.check_lost_serial_ports(107.0);
+        assert!(check.changed);
+        assert_eq!(check.messages, vec!["Node port '/dev/ttyA' reconnected"]);
+        assert_eq!(check.reconnected_ports, vec!["/dev/ttyA".to_string()]);
+        assert!(hw.lost_ports.is_empty());
+        assert!(hw.lost_times.is_empty());
+    }
+
+    #[test]
+    fn removed_port_is_not_reported_as_reconnected() {
+        let node = SerialNode::test_node("/dev/ttyA", 36);
+        let mut hw = iface_with_nodes(vec![node.clone()]);
+        node.set_reopen_pending(true);
+        hw.check_lost_serial_ports(100.0);
+        let check = hw.check_lost_serial_ports(103.0);
+        assert!(check.changed);
+        assert!(hw.lost_ports.contains("/dev/ttyA"));
+
+        // the port no longer has any nodes (removed from configuration)
+        hw.nodes.clear();
+        let check = hw.check_lost_serial_ports(104.0);
+        assert!(check.changed);
+        assert!(
+            check.messages.is_empty(),
+            "a removed port has no reconnected message"
+        );
+        assert!(check.reconnected_ports.is_empty());
+        assert!(hw.lost_ports.is_empty());
+    }
+
+    #[test]
+    fn read_failure_sets_reopen_pending_and_keeps_lost_until_reopen() {
+        let node = SerialNode::test_node("/dev/rh-no-such-port", 36);
+        let mut hw = iface_with_nodes(vec![node.clone()]);
+        for _ in 0..REOPEN_AFTER_FAILS {
+            hw.handle_read_failure(0, &node);
+        }
+        // the reopen attempt failed: still lost, no reopen_count bump
+        assert!(node.reopen_pending());
+        assert_eq!(node.reopen_count(), 0);
+        assert!(!hw.is_port_restored("/dev/rh-no-such-port"));
+    }
+
+    #[test]
+    fn is_port_restored_checks_seats_on_the_port() {
+        // seats on one multi-node port share the serial state (Arcs)
+        let a = SerialNode::test_node("/dev/ttyA", 36);
+        let b = a.clone();
+        let mut hw = iface_with_nodes(vec![a.clone(), b.clone()]);
+        b.set_reopen_pending(true);
+        assert!(a.reopen_pending(), "pending is shared by the seats");
+        assert!(!hw.is_port_restored("/dev/ttyA"));
+
+        // reopened and one seat's settings restored: the port counts as
+        // restored (Python: any(...))
+        a.set_reopen_pending(false);
+        a.set_test_reopen_count(1);
+        hw.restored_count[0] = 1;
+        assert!(hw.is_port_restored("/dev/ttyA"));
+        assert_eq!(hw.get_port_seats_str("/dev/ttyA"), " (seats 1, 2)");
     }
 }

@@ -143,7 +143,11 @@ pub fn render(template: &str, num_nodes: usize, extra: serde_json::Value) -> Res
         "led_enabled": false,
         "led_events_enabled": false,
         "vrx_enabled": false,
-        "server_messages": "",
+        // RHUI.get_ui_server_messages_str(): the server-messages banner
+        "server_messages": PAGE_STATE
+            .get()
+            .map(|s| s.ui_server_messages_str())
+            .unwrap_or_default(),
     });
     if let (Some(base), Some(extra_obj)) = (ctx.as_object_mut(), extra.as_object()) {
         for (k, v) in extra_obj {
