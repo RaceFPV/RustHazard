@@ -475,14 +475,25 @@ async fn main() {
                     .as_ref()
                     .map(|hw| hw.nodes.iter().map(|n| n.scan_hold()).collect())
                     .unwrap_or_default();
+                let mut scan_steps: Vec<(usize, u16)> = Vec::new();
                 let payload = db::with_db(&hb_state, |conn| {
                     let profile_id = db::current_profile_id(conn);
                     let freqs = db::profile_frequencies(conn, profile_id);
-                    // Advance any enabled scan before reporting, exactly like
-                    // the sweep in RHRace.get_heartbeat_json: step by interval,
-                    // wrap to min at the top of the band, narrow by zoom, and
-                    // reset the step to max when it gets finer than min.
                     let mut scan = hb_state.scan.lock().unwrap();
+                    // Report each seat's frequency as it stands BEFORE this
+                    // tick's scan step: BaseHardwareInterface.get_heartbeat_json
+                    // builds the json first and then calls set_frequency for
+                    // every node whose scan is enabled.
+                    let frequencies: Vec<i64> = (0..hb_state.node_count())
+                        .map(|i| match scan.get(i) {
+                            Some(s) if s.enabled => s.current_freq as i64,
+                            _ => freqs.get(i).map(|(_, _, f)| *f).unwrap_or(0),
+                        })
+                        .collect();
+                    // Advance every enabled scan and retune the node: step by
+                    // interval, wrap to min at the top of the band, narrow by
+                    // zoom, reset the step to max when it gets finer than min,
+                    // truncate to Hz (set_frequency(i, int(new_freq))).
                     for i in 0..hb_state.node_count() {
                         if let Some(s) = scan.get_mut(i) {
                             if s.enabled {
@@ -497,17 +508,12 @@ async fn main() {
                                         s.interval = s.max_interval;
                                     }
                                 }
-                                // set_frequency(i, int(new_freq)): truncate to Hz
-                                s.current_freq = next.trunc();
+                                let new_freq = next.trunc();
+                                s.current_freq = new_freq;
+                                scan_steps.push((i, new_freq as u16));
                             }
                         }
                     }
-                    let frequencies: Vec<i64> = (0..hb_state.node_count())
-                        .map(|i| match scan.get(i) {
-                            Some(s) if s.enabled => s.current_freq as i64,
-                            _ => freqs.get(i).map(|(_, _, f)| *f).unwrap_or(0),
-                        })
-                        .collect();
                     let mock = hb_state.mock.lock().unwrap();
                     json!({
                         "current_rssi": (0..hb_state.node_count())
@@ -534,6 +540,15 @@ async fn main() {
                             .collect::<Vec<_>>(),
                     })
                 });
+                // BaseHardwareInterface.get_heartbeat_json: set_frequency(i,
+                // int(new_freq)) for every node whose scan advanced this tick
+                if !scan_steps.is_empty() {
+                    if let Some(hw) = hb_state.hardware.lock().unwrap().as_ref() {
+                        for (i, freq) in scan_steps.drain(..) {
+                            hw.set_frequency(i, freq);
+                        }
+                    }
+                }
                 socket::broadcast(&hb_state, "heartbeat", payload);
 
                 // periodic environmental-data and cluster-status broadcasts
