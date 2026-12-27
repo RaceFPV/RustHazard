@@ -1,6 +1,7 @@
 //! Phase 3: language packs, heat generation, callouts.
 
 use crate::db;
+use std::collections::HashMap;
 use crate::state::*;
 use serde_json::{json, Value};
 
@@ -70,6 +71,7 @@ pub const PROGRAM_METHOD_CLASS_RESULT: i64 = 2;
 
 pub const HEAT_STATUS_CONFIRMED: i64 = 2;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CalcResult {
     pub calc_success: Option<bool>, // None = skipped (safe)
     pub has_calc_pilots: bool,
@@ -215,6 +217,594 @@ fn set_slot_pilot(state: &SharedState, slot_id: i64, pilot_id: Option<i64>) {
             rusqlite::params![pilot_id, slot_id],
         );
     });
+}
+
+// ---------- heat automation (src/server/heat_automation.py) ----------
+
+/// RHUtils.FREQUENCY_ID_NONE (0) marks a disabled profile seat.
+pub const FREQUENCY_ID_NONE: i64 = 0;
+
+/// One candidate pilot for a seat: heat_automation.py run_auto_frequency's
+/// node['matches'] entry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SlotMatch {
+    pub slot_id: i64,
+    pub band: Option<String>,
+    pub priority: bool,
+}
+
+/// One available seat: heat_automation.py run_auto_frequency's
+/// available_seats entry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AvailableSeat {
+    pub idx: i64,
+    pub freq: i64,
+    pub band: Option<String>,
+    pub channel: Option<i64>,
+    pub matches: Vec<SlotMatch>,
+}
+
+/// find_best_slot_node_basic / find_best_slot_node_adaptive selected by
+/// TIMING.calibrationMode (calc_heat's adaptive flag).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotStrategy {
+    Basic,
+    Adaptive,
+}
+
+/// calc_heat's outcome: Python returns 'safe', 'unsafe' or 'no-heat'.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalcHeatOutcome {
+    Safe,
+    Unsafe,
+    NoHeat,
+}
+
+/// Result of heat_automation.py HeatAutomator.calc_heat: the outcome, the
+/// calc_heat_pilots result, and the deduplicated preassignments used for
+/// the heat_plan_result payload.
+pub struct CalcHeatResult {
+    pub outcome: CalcHeatOutcome,
+    pub calc_result: CalcResult,
+    pub preassigned: Vec<(i64, i64)>,
+}
+
+#[derive(Clone, Debug)]
+struct AutoSlot {
+    id: i64,
+    node_index: Option<i64>,
+    pilot_id: Option<i64>,
+}
+
+/// Small non-crypto RNG for the places Python uses random.shuffle /
+/// random.randint (tie-breaking between equally good seats).
+struct AutoRng {
+    state: u64,
+}
+
+impl AutoRng {
+    fn new() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e37_79b9_7f4a_7c15);
+        let seed = (nanos ^ ((std::process::id() as u64) << 32)) | 1;
+        AutoRng { state: seed.max(1) }
+    }
+
+    #[cfg(test)]
+    fn from_seed(seed: u64) -> Self {
+        AutoRng { state: seed.max(1) }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        if n == 0 {
+            0
+        } else {
+            (self.next_u64() % n as u64) as usize
+        }
+    }
+
+    fn shuffle<T>(&mut self, slice: &mut [T]) {
+        for i in (1..slice.len()).rev() {
+            let j = self.below(i + 1);
+            slice.swap(i, j);
+        }
+    }
+}
+
+/// heat_automation.py run_auto_frequency available-seat loop, including the
+/// upstream dedupe: a seat whose frequency already exists in the list is not
+/// offered, and preassigned seats are excluded.
+pub fn build_available_seats(
+    profile: &[(Option<String>, Option<i64>, i64)],
+    num_nodes: usize,
+    preassigned: &[(i64, i64)],
+) -> Vec<AvailableSeat> {
+    let mut available_seats: Vec<AvailableSeat> = Vec::new();
+    for node_index in 0..num_nodes {
+        let Some((band, channel, freq)) = profile.get(node_index) else {
+            continue;
+        };
+        if *freq == FREQUENCY_ID_NONE {
+            continue;
+        }
+        if preassigned
+            .iter()
+            .any(|(_, seat)| *seat == node_index as i64)
+        {
+            continue;
+        }
+        // don't consider seat available if frequency is a duplicate
+        if available_seats.iter().any(|seat| seat.freq == *freq) {
+            continue;
+        }
+        available_seats.push(AvailableSeat {
+            idx: node_index as i64,
+            freq: *freq,
+            band: band.clone(),
+            channel: *channel,
+            matches: Vec::new(),
+        });
+    }
+    available_seats
+}
+
+/// Mirrors HeatAutomator.find_best_slot_node_basic (prioritizing minimum
+/// channel changes).
+fn find_best_slot_node_basic(
+    available_seats: &[AvailableSeat],
+    rng: &mut AutoRng,
+) -> Option<(usize, i64)> {
+    // if only one match has priority
+    for (an_idx, node) in available_seats.iter().enumerate() {
+        let mut num_priority = 0;
+        let mut best_match = 0;
+        for (idx, option) in node.matches.iter().enumerate() {
+            if option.priority {
+                num_priority += 1;
+                best_match = idx;
+            }
+        }
+        if num_priority == 1 {
+            return Some((an_idx, node.matches[best_match].slot_id));
+        }
+    }
+
+    // if any match has priority
+    for (an_idx, node) in available_seats.iter().enumerate() {
+        let mut order: Vec<usize> = (0..node.matches.len()).collect();
+        rng.shuffle(&mut order);
+        for idx in order {
+            if node.matches[idx].priority {
+                return Some((an_idx, node.matches[idx].slot_id));
+            }
+        }
+    }
+
+    // if only match
+    for (an_idx, node) in available_seats.iter().enumerate() {
+        if node.matches.len() == 1 {
+            return Some((an_idx, node.matches[0].slot_id));
+        }
+    }
+
+    // if any match
+    for (an_idx, node) in available_seats.iter().enumerate() {
+        if !node.matches.is_empty() {
+            let idx = rng.below(node.matches.len());
+            return Some((an_idx, node.matches[idx].slot_id));
+        }
+    }
+
+    None
+}
+
+/// Mirrors HeatAutomator.find_best_slot_node_adaptive (suitable for
+/// Adaptive Calibration: prefers one-match seats before priority matches).
+fn find_best_slot_node_adaptive(
+    available_seats: &[AvailableSeat],
+    rng: &mut AutoRng,
+) -> Option<(usize, i64)> {
+    // if only match has priority
+    for (an_idx, node) in available_seats.iter().enumerate() {
+        if node.matches.len() == 1 && node.matches[0].priority {
+            return Some((an_idx, node.matches[0].slot_id));
+        }
+    }
+
+    // if only match
+    for (an_idx, node) in available_seats.iter().enumerate() {
+        if node.matches.len() == 1 {
+            return Some((an_idx, node.matches[0].slot_id));
+        }
+    }
+
+    // if one match has priority
+    for (an_idx, node) in available_seats.iter().enumerate() {
+        let mut num_priority = 0;
+        let mut best_match = 0;
+        for (idx, option) in node.matches.iter().enumerate() {
+            if option.priority {
+                num_priority += 1;
+                best_match = idx;
+            }
+        }
+        if num_priority == 1 {
+            return Some((an_idx, node.matches[best_match].slot_id));
+        }
+    }
+
+    // if any match has priority
+    for (an_idx, node) in available_seats.iter().enumerate() {
+        let mut order: Vec<usize> = (0..node.matches.len()).collect();
+        rng.shuffle(&mut order);
+        for idx in order {
+            if node.matches[idx].priority {
+                return Some((an_idx, node.matches[idx].slot_id));
+            }
+        }
+    }
+
+    // if any match
+    for (an_idx, node) in available_seats.iter().enumerate() {
+        if !node.matches.is_empty() {
+            let idx = rng.below(node.matches.len());
+            return Some((an_idx, node.matches[idx].slot_id));
+        }
+    }
+
+    None
+}
+
+fn pick_best_slot_node(
+    strategy: SlotStrategy,
+    available_seats: &[AvailableSeat],
+    rng: &mut AutoRng,
+) -> Option<(usize, i64)> {
+    match strategy {
+        SlotStrategy::Basic => find_best_slot_node_basic(available_seats, rng),
+        SlotStrategy::Adaptive => find_best_slot_node_adaptive(available_seats, rng),
+    }
+}
+
+/// calc_heat's "ensure no duplicate seats": keep the first slot for each
+/// assigned seat, in insertion order.
+fn dedupe_preassignments(preassignments: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    let mut filtered: Vec<(i64, i64)> = Vec::new();
+    let mut used_seats: Vec<i64> = Vec::new();
+    for (slot, seat) in preassignments {
+        if !used_seats.contains(seat) {
+            filtered.push((*slot, *seat));
+            used_seats.push(*seat);
+        }
+    }
+    filtered
+}
+
+/// Mirrors the body of HeatAutomator.run_auto_frequency after available seats
+/// and matches have been collected: the calc_fn while-loop, elimination, the
+/// D-band fallback, and the no-history fallback.
+fn assign_auto_frequency(
+    slots: &mut [AutoSlot],
+    available_seats: &mut Vec<AvailableSeat>,
+    strategy: SlotStrategy,
+    rng: &mut AutoRng,
+) {
+    let mut eliminated_matches: Vec<Option<SlotMatch>> = Vec::new();
+    while !available_seats.is_empty() {
+        // request assignment from calc function
+        let picked = pick_best_slot_node(strategy, available_seats, rng);
+        if let Some((an_idx, slot_id)) = picked {
+            // calc function returned assignment
+            let m_node = &available_seats[an_idx];
+            let seat_idx = m_node.idx;
+            if let Some(slot) = slots.iter_mut().find(|s| s.id == slot_id) {
+                slot.node_index = Some(seat_idx);
+            }
+            let m_matches = m_node.matches.clone();
+            for slot_match in m_matches.iter() {
+                if slot_match.slot_id != slot_id {
+                    eliminated_matches.push(Some(slot_match.clone()));
+                }
+            }
+            available_seats.remove(an_idx);
+            for available_node in available_seats.iter_mut() {
+                available_node.matches.retain(|m| m.slot_id != slot_id);
+            }
+        } else {
+            // calc function didn't make an assignment
+            rng.shuffle(available_seats);
+            if !eliminated_matches.is_empty() {
+                for slot_idx in 0..eliminated_matches.len() {
+                    let slot_match = eliminated_matches[slot_idx].clone();
+                    if let Some(slot_match) = slot_match {
+                        let slot_unassigned = slots
+                            .iter()
+                            .find(|s| s.id == slot_match.slot_id)
+                            .map(|s| s.node_index.is_none())
+                            .unwrap_or(false);
+                        if slot_unassigned {
+                            // Stay on D-band if needed
+                            if slot_match.band.as_deref() == Some("D") && slot_match.priority {
+                                if let Some(n_idx) = available_seats
+                                    .iter()
+                                    .position(|node| node.band.as_deref() == Some("D"))
+                                {
+                                    let seat_idx = available_seats[n_idx].idx;
+                                    if let Some(slot) =
+                                        slots.iter_mut().find(|s| s.id == slot_match.slot_id)
+                                    {
+                                        slot.node_index = Some(seat_idx);
+                                    }
+                                    available_seats.remove(n_idx);
+                                }
+                            } else {
+                                // else explicitly avoid D-band
+                                if let Some(n_idx) = available_seats
+                                    .iter()
+                                    .position(|node| node.band.as_deref() != Some("D"))
+                                {
+                                    let seat_idx = available_seats[n_idx].idx;
+                                    if let Some(slot) =
+                                        slots.iter_mut().find(|s| s.id == slot_match.slot_id)
+                                    {
+                                        slot.node_index = Some(seat_idx);
+                                    }
+                                    available_seats.remove(n_idx);
+                                }
+                            }
+                        }
+                    }
+                    eliminated_matches[slot_idx] = None;
+                }
+                // Python's following loop (heat_automation.py lines 297-305) is
+                // a no-op because the loop above already set every entry None.
+                eliminated_matches.retain(|m| m.is_some());
+            } else {
+                // place pilots with no history into first available slots
+                for slot in slots.iter_mut() {
+                    if slot.node_index.is_none() && slot.pilot_id.is_some() {
+                        if let Some(first) = available_seats.first() {
+                            slot.node_index = Some(first.idx);
+                            available_seats.remove(0);
+                        } else {
+                            tracing::warn!(
+                                "Dropping pilot {}; No remaining available nodes for slot {}",
+                                slot.pilot_id.unwrap_or(0),
+                                slot.id
+                            );
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// Mirrors heat_automation.py HeatAutomator.run_auto_frequency.
+pub fn run_auto_frequency(
+    state: &SharedState,
+    heat_id: i64,
+    current_frequencies: &[(Option<String>, Option<i64>, i64)],
+    num_nodes: usize,
+    strategy: SlotStrategy,
+    preassigned: &[(i64, i64)],
+) -> bool {
+    let auto_frequency = db::with_db(state, |conn| {
+        conn.query_row(
+            "SELECT auto_frequency FROM heat WHERE id = ?1",
+            [heat_id],
+            |r| r.get::<_, bool>(0),
+        )
+        .ok()
+    });
+    if auto_frequency != Some(true) {
+        tracing::debug!("requested auto-frequency when disabled");
+        return true;
+    }
+
+    // slots are read in Python's get_heatNodes_by_heat order before clearing
+    // all node assignments
+    let (mut slots, used_frequencies) = db::with_db(state, |conn| {
+        let mut slots: Vec<AutoSlot> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, node_index, pilot_id FROM heat_node
+                     WHERE heat_id = ?1 ORDER BY node_index, id",
+                )
+                .unwrap();
+            let mut rows = stmt.query([heat_id]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                slots.push(AutoSlot {
+                    id: row.get(0).unwrap(),
+                    node_index: row.get(1).unwrap(),
+                    pilot_id: row.get(2).unwrap(),
+                });
+            }
+        }
+        let _ = conn.execute(
+            "UPDATE heat_node SET node_index = NULL WHERE heat_id = ?1",
+            [heat_id],
+        );
+        let mut used: HashMap<i64, Option<String>> = HashMap::new();
+        for slot in &slots {
+            if let Some(pid) = slot.pilot_id {
+                if pid != 0 && !used.contains_key(&pid) {
+                    let value: Option<String> = conn
+                        .query_row(
+                            "SELECT used_frequencies FROM pilot WHERE id = ?1",
+                            [pid],
+                            |r| r.get(0),
+                        )
+                        .ok();
+                    used.insert(pid, value);
+                }
+            }
+        }
+        (slots, used)
+    });
+
+    // run preassignments
+    for slot in slots.iter_mut() {
+        slot.node_index = None;
+        if let Some((_, seat)) = preassigned.iter().find(|(s, _)| *s == slot.id) {
+            slot.node_index = Some(*seat);
+        }
+    }
+
+    // collect node data (with the duplicate-frequency dedupe)
+    let mut available_seats = build_available_seats(current_frequencies, num_nodes, preassigned);
+
+    // get frequency matches from pilots
+    for slot in &slots {
+        if slot.node_index.is_some() {
+            continue;
+        }
+        let Some(pid) = slot.pilot_id else {
+            continue;
+        };
+        if pid == 0 {
+            continue;
+        }
+        let Some(Some(used_json)) = used_frequencies.get(&pid) else {
+            continue;
+        };
+        if used_json.is_empty() {
+            continue;
+        }
+        let used: Vec<Value> = match serde_json::from_str(used_json) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let end_idx = used.len() as isize - 1;
+        for node in available_seats.iter_mut() {
+            for (f_idx, pilot_freq) in used.iter().enumerate() {
+                let Some(pf) = pilot_freq.get("f").and_then(|v| v.as_i64()) else {
+                    continue;
+                };
+                if node.freq == pf {
+                    node.matches.push(SlotMatch {
+                        slot_id: slot.id,
+                        band: pilot_freq
+                            .get("b")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string()),
+                        priority: f_idx as isize == end_idx,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut rng = AutoRng::new();
+    assign_auto_frequency(&mut slots, &mut available_seats, strategy, &mut rng);
+
+    db::with_db(state, |conn| {
+        for slot in &slots {
+            if let Some(seat) = slot.node_index {
+                let _ = conn.execute(
+                    "UPDATE heat_node SET node_index = ?1 WHERE id = ?2",
+                    rusqlite::params![seat, slot.id],
+                );
+            }
+        }
+    });
+    true
+}
+
+/// Mirrors heat_automation.py HeatAutomator.calc_heat: run calc_heat_pilots,
+/// then auto-frequency when the plan is dynamic or the heat has
+/// auto_frequency enabled. Returns the outcome plus the data needed to emit
+/// heat_plan_result (Python returns 'safe' / 'unsafe' / 'no-heat').
+pub fn calc_heat(
+    state: &SharedState,
+    heat_id: i64,
+    preassignments: &[(i64, i64)],
+) -> CalcHeatResult {
+    let auto_frequency = db::with_db(state, |conn| {
+        conn.query_row(
+            "SELECT auto_frequency FROM heat WHERE id = ?1",
+            [heat_id],
+            |r| r.get::<_, bool>(0),
+        )
+        .ok()
+    });
+    let Some(auto_frequency) = auto_frequency else {
+        return CalcHeatResult {
+            outcome: CalcHeatOutcome::NoHeat,
+            calc_result: CalcResult {
+                calc_success: Some(false),
+                has_calc_pilots: false,
+                unassigned_slots: 0,
+            },
+            preassigned: Vec::new(),
+        };
+    };
+
+    let calc_result = calc_heat_pilots(state, heat_id);
+
+    if calc_result.calc_success == Some(false) {
+        tracing::warn!("Heat {} plan cannot be fulfilled.", heat_id);
+    }
+    if calc_result.calc_success.is_none() {
+        return CalcHeatResult {
+            outcome: CalcHeatOutcome::Safe,
+            calc_result,
+            preassigned: preassignments.to_vec(),
+        };
+    }
+    if calc_result.calc_success == Some(true)
+        && !calc_result.has_calc_pilots
+        && !auto_frequency
+    {
+        // Heat has no calc issues, no dynamic slots, and auto-frequency is off
+        return CalcHeatResult {
+            outcome: CalcHeatOutcome::Safe,
+            calc_result,
+            preassigned: preassignments.to_vec(),
+        };
+    }
+
+    let adaptive = db::get_config_number(state, "TIMING", "calibrationMode", 0.0) != 0.0;
+    let strategy = if adaptive {
+        SlotStrategy::Adaptive
+    } else {
+        SlotStrategy::Basic
+    };
+
+    let current_frequencies = db::with_db(state, |conn| {
+        let profile_id = db::current_profile_id(conn);
+        db::profile_frequencies(conn, profile_id)
+    });
+    let num_nodes = state.node_count();
+
+    let preassigned = dedupe_preassignments(preassignments);
+    run_auto_frequency(
+        state,
+        heat_id,
+        &current_frequencies,
+        num_nodes,
+        strategy,
+        &preassigned,
+    );
+
+    CalcHeatResult {
+        outcome: CalcHeatOutcome::Unsafe,
+        calc_result,
+        preassigned,
+    }
 }
 
 /// resolve_slot_unset_nodes: assign free seats, in slot order, to slots
@@ -403,5 +993,143 @@ pub fn persisted_callouts(data_dir: &str) -> Option<Value> {
         }
         Value::Null => None,
         other => Some(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_profile(freqs: &[i64]) -> Vec<(Option<String>, Option<i64>, i64)> {
+        freqs
+            .iter()
+            .enumerate()
+            .map(|(idx, freq)| {
+                if *freq == 0 {
+                    (None, None, 0)
+                } else {
+                    (Some("R".to_string()), Some(idx as i64 + 1), *freq)
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn build_available_seats_skips_duplicate_frequency() {
+        let profile = test_profile(&[5658, 5658, 5695, 5760, 0, 0, 0, 0]);
+        let seats = build_available_seats(&profile, 8, &[]);
+        let idxs: Vec<i64> = seats.iter().map(|s| s.idx).collect();
+        let freqs: Vec<i64> = seats.iter().map(|s| s.freq).collect();
+        // upstream dedupe: the second 5658 seat is not offered, first wins
+        assert_eq!(idxs, vec![0, 2, 3]);
+        assert_eq!(freqs, vec![5658, 5695, 5760]);
+        assert!(!idxs.contains(&1));
+    }
+
+    #[test]
+    fn build_available_seats_excludes_preassigned() {
+        let profile = test_profile(&[5658, 5695, 5760, 5800]);
+        let seats = build_available_seats(&profile, 4, &[(10, 0)]);
+        assert_eq!(
+            seats.iter().map(|s| s.idx).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "preassigned seat 0 must be excluded"
+        );
+
+        // A duplicate of a preassigned seat is still offered: the Python
+        // dedupe only compares against available_seats, which no longer
+        // contains the preassigned seat.
+        let profile = test_profile(&[5658, 5658, 5695]);
+        let seats = build_available_seats(&profile, 3, &[(10, 0)]);
+        assert_eq!(
+            seats.iter().map(|s| s.idx).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn dedupe_preassignments_keeps_first_slot_per_seat() {
+        let deduped = dedupe_preassignments(&[(1, 3), (2, 3), (4, 1)]);
+        assert_eq!(deduped, vec![(1, 3), (4, 1)]);
+    }
+
+    fn seat(idx: i64, matches: Vec<SlotMatch>) -> AvailableSeat {
+        AvailableSeat {
+            idx,
+            freq: 5658,
+            band: Some("R".to_string()),
+            channel: Some(1),
+            matches,
+        }
+    }
+
+    fn slot_match(slot_id: i64, priority: bool) -> SlotMatch {
+        SlotMatch {
+            slot_id,
+            band: Some("R".to_string()),
+            priority,
+        }
+    }
+
+    #[test]
+    fn basic_and_adaptive_strategies_differ_on_single_match() {
+        // seat 0 has one priority and one other match; seat 1 has a single
+        // (non-priority) match. Basic picks the priority match on seat 0;
+        // adaptive prefers the only match on seat 1.
+        let seats = vec![
+            seat(0, vec![slot_match(10, true), slot_match(11, false)]),
+            seat(1, vec![slot_match(20, false)]),
+        ];
+        let mut rng = AutoRng::from_seed(7);
+        assert_eq!(
+            find_best_slot_node_basic(&seats, &mut rng),
+            Some((0, 10))
+        );
+        assert_eq!(
+            find_best_slot_node_adaptive(&seats, &mut rng),
+            Some((1, 20))
+        );
+    }
+
+    #[test]
+    fn basic_prefers_single_priority_match() {
+        let seats = vec![
+            seat(0, vec![slot_match(10, true), slot_match(11, true)]),
+            seat(1, vec![slot_match(20, false), slot_match(21, true)]),
+        ];
+        let mut rng = AutoRng::from_seed(3);
+        assert_eq!(
+            find_best_slot_node_basic(&seats, &mut rng),
+            Some((1, 21))
+        );
+    }
+
+    #[test]
+    fn auto_frequency_places_pilot_without_history_in_first_seat() {
+        let mut slots = vec![AutoSlot {
+            id: 7,
+            node_index: None,
+            pilot_id: Some(42),
+        }];
+        let mut seats = vec![
+            AvailableSeat {
+                idx: 2,
+                freq: 5760,
+                band: Some("F".to_string()),
+                channel: Some(2),
+                matches: Vec::new(),
+            },
+            AvailableSeat {
+                idx: 5,
+                freq: 5843,
+                band: Some("R".to_string()),
+                channel: Some(6),
+                matches: Vec::new(),
+            },
+        ];
+        let mut rng = AutoRng::from_seed(11);
+        assign_auto_frequency(&mut slots, &mut seats, SlotStrategy::Basic, &mut rng);
+        assert!(slots[0].node_index == Some(2) || slots[0].node_index == Some(5));
+        assert_eq!(seats.len(), 1);
     }
 }
