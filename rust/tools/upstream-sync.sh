@@ -35,12 +35,16 @@ LOG_PREFIX="[upstream-sync]"
 TRUSTED_CONTRIBUTORS="${TRUSTED_CONTRIBUTORS:-2Turbulent,Alessandro Fiorillo,Andrey Zhereshchin,Arnaud M,Bryce Gruber,Dan Vogel,David Just,Diez B. Roggisch,E Thomas,Eduardo,Glenn Pringle,Hazard Creative,HazardCreative,J Ro,Jens Hofmann,JosepBC,KennyVDSypt,Klaas Schoute,Klaus Michael,Licardo,Louis Hitchcock,Mark Hale,Master92,Nandox7,Paulo Jesus,RaceFPV,Ramon Hernandez Roldan,Rodrigo Cardenas,ScorpionTDL,Vigneswara Baarathi,Viki Baarathi,Vlad Kolotoff,bob9,callmeyagr,eedok,husky-koglhof,kestux75,mac@multiprotocol,pamjesus,pulquero,ryaniftron,skyfpv,szafranski,まっく まるちぷろとこる,ethomas997,i-am-grub,jrwrodgers,klaasnicolaas,rodcar125,LouisHitchcock,vkolotov}"
 MAX_OUTPUT_RATIO="${MAX_OUTPUT_RATIO:-20}"
 
-# Files the work branch deliberately owns and rewrites. When upstream edits
-# one too, the merge conflict is resolved in favour of rust instead of
-# aborting the sync; a conflict anywhere else still aborts. README.md was
-# replaced by the port's own documentation (the Python source is kept as the
-# spec, not the front page), and every upstream README edit conflicts with it.
-OURS_OWNED_PATHS="${OURS_OWNED_PATHS:-README.md}"
+# Paths the work branch deliberately owns. When upstream edits one too, the
+# merge conflict is resolved in favour of rust instead of aborting the sync;
+# a conflict anywhere else still aborts.
+#   README.md     replaced by the port's own documentation (the Python source
+#                 is kept as the spec, not the front page)
+#   AGENTS.md, CLAUDE.md, .github/copilot-instructions.md
+#                 upstream's agent-guidance files, which describe the Python
+#                 project; the port's own guidance is AGENT.md, so these are
+#                 deleted here and the deletion is kept across syncs
+OURS_OWNED_PATHS="${OURS_OWNED_PATHS:-README.md AGENTS.md CLAUDE.md .github/copilot-instructions.md}"
 
 # The suite needs python-socketio, and its version matters: Linuxbrew's
 # python3 satisfies the import but breaks six tests, while the project venv
@@ -86,13 +90,24 @@ $conflicted
 EOF
     while IFS= read -r path; do
         [ -z "$path" ] && continue
-        if ! git checkout --ours -- "$path"; then
-            log "could not take rust's copy of $path — aborting"
-            git merge --abort 2>/dev/null || true
-            return 1
+        if git cat-file -e "HEAD:$path" 2>/dev/null; then
+            if ! git checkout --ours -- "$path"; then
+                log "could not take rust's copy of $path — aborting"
+                git merge --abort 2>/dev/null || true
+                return 1
+            fi
+            git add -- "$path"
+            log "resolved conflict — kept rust's copy of $path"
+        else
+            # The port deleted this owned path; an upstream edit makes it a
+            # modify/delete conflict, whose resolution is to keep the deletion.
+            if ! git rm -q --ignore-unmatch -- "$path"; then
+                log "could not remove $path — aborting"
+                git merge --abort 2>/dev/null || true
+                return 1
+            fi
+            log "resolved conflict — kept rust's removal of $path"
         fi
-        git add -- "$path"
-        log "resolved conflict — kept rust's copy of $path"
     done <<EOF
 $conflicted
 EOF

@@ -29,6 +29,11 @@ src/node/              Arduino C++ firmware (never was Python)
 src/tests/protocol/    Python protocol test suite (68 tests, cross-validates)
 ```
 
+Upstream's agent-guidance files (`AGENTS.md`, `CLAUDE.md`,
+`.github/copilot-instructions.md`) describe the Python project and are
+deliberately absent here — this file is the guidance for the Rust port, and
+those paths sit in `OURS_OWNED_PATHS` so a sync keeps the deletion.
+
 ## Build and test
 
 ```bash
@@ -207,11 +212,12 @@ branch. If that pending branch no longer merges into `main`, the run re-ports
 and force-refreshes it — the ref is a generated artifact, and a commit by
 anyone other than the sync identity is refused rather than overwritten.
 
-A merge conflict is only auto-resolved for files in `OURS_OWNED_PATHS`
-(default `README.md`, which the port rewrote wholesale): the
-resolver keeps rust's copy — upstream's docs in the same merge still
-land — and logs the path. Every upstream README edit used to abort the
-whole sync; a conflict in any other file still aborts and resets.
+A merge conflict is only auto-resolved for paths in `OURS_OWNED_PATHS`
+(default `README.md AGENTS.md CLAUDE.md .github/copilot-instructions.md`):
+for a file the port still has (`README.md`, the port's own docs) the resolver
+keeps our copy; for a path the port deleted (upstream's Python-project agent
+guidance) it keeps our deletion — other files from the same merge still land
+— and logs the path. A conflict anywhere else still aborts and resets.
 
 A port that produces no usable edits (`no_edits`, `parse_error`) FAILS the
 run rather than committing a green merge-only commit: silence is
