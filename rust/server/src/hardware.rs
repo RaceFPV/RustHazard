@@ -48,10 +48,21 @@ pub struct HardwareInterface {
     /// last serial reopen_count seen per node (node.rh_restored_count):
     /// a change means the board restarted and its settings must be restored
     restored_count: Vec<u32>,
+    /// a node whose serial port was lost; waiting for data after reconnect
+    /// (node.history_gap_flag / node.history_gap_settle_time)
+    history_gap_flag: Vec<bool>,
+    history_gap_settle_time: Vec<Option<f64>>,
+    /// monotonic time of the last successful lap-stats read per node
+    /// (node.last_read_ok_time)
+    last_read_ok_time: Vec<Option<f64>>,
 }
 
 /// consecutive failed update passes before attempting a port reopen
 const REOPEN_AFTER_FAILS: u32 = 10;
+
+/// RHInterface.HISTORY_GAP_SETTLE_SECS: time after node settings are restored
+/// before its RSSI is used to end a history gap
+const HISTORY_GAP_SETTLE_SECS: f64 = 0.5;
 
 /// Identity of the physical USB device behind a serial port.  On Windows the
 /// USB descriptor (VID/PID/serial) is the only stable identity: COM names
@@ -59,6 +70,9 @@ const REOPEN_AFTER_FAILS: u32 = 10;
 /// every scan treated every free USB serial port as a new node and probed it
 /// forever (including the C5VTX rig on COM4).
 fn usb_identity(port: &str) -> Option<String> {
+    if crate::url_port::is_url_port(port) {
+        return None; // network ports have no USB identity
+    }
     if cfg!(windows) {
         let wanted = port
             .trim_start_matches("\\\\.\\")
@@ -153,6 +167,9 @@ impl HardwareInterface {
             read_fail_streak: Vec::new(),
             lap_check_pending: Vec::new(),
             restored_count: Vec::new(),
+            history_gap_flag: Vec::new(),
+            history_gap_settle_time: Vec::new(),
+            last_read_ok_time: Vec::new(),
         }
     }
 
@@ -161,8 +178,12 @@ impl HardwareInterface {
             .port_names
             .iter()
             .map(|p| {
-                if p.starts_with("/dev/") || cfg!(windows) {
-                    // Windows port names (e.g. "COM3") are used as-is
+                if crate::url_port::is_url_port(p)
+                    || p.starts_with("/dev/")
+                    || cfg!(windows)
+                {
+                    // Windows port names (e.g. "COM3") and network URLs are
+                    // used as-is
                     p.clone()
                 } else {
                     format!("/dev/{}", p)
@@ -189,6 +210,9 @@ impl HardwareInterface {
         self.lap_check_pending = vec![false; n];
         self.restore_pending = vec![false; n];
         self.restored_count = vec![0; n];
+        self.history_gap_flag = vec![false; n];
+        self.history_gap_settle_time = vec![None; n];
+        self.last_read_ok_time = vec![None; n];
         self.usb_ids = self.nodes.iter().map(|nd| usb_identity(&nd.port)).collect();
     }
 
@@ -271,6 +295,28 @@ impl HardwareInterface {
                 continue; // in use by band scanner (no polling)
             }
 
+            // a network port was just lost (serial_node.handle_port_error):
+            // remember where the RSSI history has a gap (RHInterface.update
+            // history_gap_flag / BaseHardwareInterface.add_history_gap_entry)
+            if node.reopen_pending()
+                && !self.history_gap_flag.get(idx).copied().unwrap_or(false)
+            {
+                self.history_gap_flag[idx] = true;
+                self.history_gap_settle_time[idx] = None;
+                if let Some(last_ok) = self.last_read_ok_time.get(idx).copied().flatten() {
+                    let has_history = state
+                        .mock
+                        .lock()
+                        .unwrap()
+                        .get(idx)
+                        .map(|m| !m.history_times.is_empty())
+                        .unwrap_or(false);
+                    if has_history {
+                        self.add_history_gap_entry(state, idx, last_ok);
+                    }
+                }
+            }
+
             // serial reopen_count changed: the board restarted (a module reboot
             // marks it via set_restarted), so restore its node settings once it
             // answers again (_check_restore_node_settings)
@@ -312,6 +358,9 @@ impl HardwareInterface {
                     let _ = node.write_exit_at_level(x as u16);
                     self.restore_pending[idx] = false;
                     self.port_reopen_backoff.remove(&node.port);
+                    // _check_restore_node_settings: the RSSI is used to end a
+                    // history gap after this settle time
+                    self.history_gap_settle_time[idx] = Some(now + HISTORY_GAP_SETTLE_SECS);
                     tracing::info!(
                         "Node {} answered after reopen; frequency {} and levels restored",
                         idx + 1,
@@ -453,6 +502,9 @@ impl HardwareInterface {
             self.lap_check_pending.push(false);
             self.restore_pending.push(false);
             self.restored_count.push(0);
+            self.history_gap_flag.push(false);
+            self.history_gap_settle_time.push(None);
+            self.last_read_ok_time.push(None);
             self.port_names.push(node.port.clone());
             self.usb_ids.push(usb_identity(&node.port));
             let arc = Arc::new(node);
@@ -509,6 +561,9 @@ impl HardwareInterface {
         while self.cur_exit_at.len() < n { self.cur_exit_at.push(0); }
         while self.read_fail_streak.len() < n { self.read_fail_streak.push(0); }
         while self.lap_check_pending.len() < n { self.lap_check_pending.push(false); }
+        while self.history_gap_flag.len() < n { self.history_gap_flag.push(false); }
+        while self.history_gap_settle_time.len() < n { self.history_gap_settle_time.push(None); }
+        while self.last_read_ok_time.len() < n { self.last_read_ok_time.push(None); }
     }
 
     /// Records a failed read pass and reopens the port after a sustained
@@ -519,6 +574,12 @@ impl HardwareInterface {
     /// read (_check_restore_node_settings in Python).
     fn handle_read_failure(&mut self, idx: usize, node: &SerialNode) {
         if idx >= self.read_fail_streak.len() {
+            return;
+        }
+        if crate::url_port::is_url_port(&node.port) {
+            // a network port is closed and reopened by SerialNode itself
+            // (serial_node._url_port_silent / _url_port_reopen) with its own
+            // retry backoff; only the history gap is tracked here
             return;
         }
         self.read_fail_streak[idx] += 1;
@@ -607,6 +668,41 @@ impl HardwareInterface {
         }
     }
 
+    /// Adds an RSSI history entry at one end of a time with no data from the
+    /// node (BaseHardwareInterface.add_history_gap_entry), so that the history
+    /// does not join the readings on either side of it.
+    fn add_history_gap_entry_with_rssi(
+        &self,
+        state: &SharedState,
+        idx: usize,
+        rssi: i64,
+        entry_time: f64,
+    ) {
+        let race_status = state.race.lock().unwrap().race_status;
+        if race_status == RACE_STATUS_DONE {
+            return;
+        }
+        let mut mock = state.mock.lock().unwrap();
+        if let Some(m) = mock.get_mut(idx) {
+            if m.history_times.is_empty() || entry_time > *m.history_times.last().unwrap() {
+                m.history_values.push(rssi);
+                m.history_times.push(entry_time);
+            }
+        }
+    }
+
+    /// The gap entry uses the node's current RSSI (node.current_rssi).
+    fn add_history_gap_entry(&self, state: &SharedState, idx: usize, entry_time: f64) {
+        let rssi = state
+            .mock
+            .lock()
+            .unwrap()
+            .get(idx)
+            .map(|m| m.current_rssi)
+            .unwrap_or(0);
+        self.add_history_gap_entry_with_rssi(state, idx, rssi, entry_time);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn process_lap_stats(
         &mut self,
@@ -619,6 +715,9 @@ impl HardwareInterface {
         now: f64,
     ) {
         self.read_fail_streak[idx] = 0;
+        if idx < self.last_read_ok_time.len() {
+            self.last_read_ok_time[idx] = Some(now);
+        }
 
         // node restarted while the port was down: resync the lap counter
         // without recording a pass (rh_lap_check_pending in Python)
@@ -684,6 +783,19 @@ impl HardwareInterface {
                 m.prune_history(now);
             }
         }
+        drop(mock);
+
+        // BaseHardwareInterface.process_history: after the node settings were
+        // restored, end the history gap once the settle time has passed
+        if self.history_gap_flag.get(idx).copied().unwrap_or(false) {
+            if let Some(settle_time) = self.history_gap_settle_time.get(idx).copied().flatten() {
+                if race_status != RACE_STATUS_DONE && now >= settle_time {
+                    self.history_gap_flag[idx] = false;
+                    let rssi = stats.rssi_val;
+                    self.add_history_gap_entry_with_rssi(state, idx, rssi, now);
+                }
+            }
+        }
     }
 
     fn poll_simple_node(
@@ -705,6 +817,9 @@ impl HardwareInterface {
             }
         };
         self.read_fail_streak[idx] = 0;
+        if idx < self.last_read_ok_time.len() {
+            self.last_read_ok_time[idx] = Some(now);
+        }
 
         let enter_at = self.cur_enter_at.get(idx).copied().unwrap_or(node.enter_at_level);
         let exit_at = self.cur_exit_at.get(idx).copied().unwrap_or(node.exit_at_level);

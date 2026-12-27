@@ -45,6 +45,7 @@ mod scanner;
 mod sensor;
 mod socket;
 mod state;
+mod url_port;
 mod util;
 
 use axum::extract::State;
