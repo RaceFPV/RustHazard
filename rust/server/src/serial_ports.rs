@@ -165,7 +165,6 @@ pub fn is_host_uart_port(port: &str) -> bool {
 
 /// is_onboard_uart_port: True if the serial port is an on-board UART by
 /// name (so it does not need to be present).
-#[allow(dead_code)]
 pub fn is_onboard_uart_port(port: &str) -> bool {
     let port = port.trim();
     let resolved = std::fs::canonicalize(port).unwrap_or_else(|_| std::path::PathBuf::from(port));

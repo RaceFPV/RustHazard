@@ -43,6 +43,46 @@ impl ServerHandle {
     pub fn log_tail(&self) -> String {
         std::fs::read_to_string(&self.log_path).unwrap_or_else(|_| "(log unavailable)".into())
     }
+
+    /// The server's own log file (logs/rh_*.log, the Server Log page's file),
+    /// written at FILELOG_LEVEL with the [LEVEL] markers the page parses.
+    pub fn log_file_text(&self) -> String {
+        let logs_dir = self.data_dir.join("logs");
+        let mut text = String::new();
+        if let Ok(entries) = std::fs::read_dir(&logs_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("rh_") && n.ends_with(".log"))
+                    .unwrap_or(false)
+                {
+                    if let Ok(t) = std::fs::read_to_string(&p) {
+                        text.push_str(&t);
+                    }
+                }
+            }
+        }
+        text
+    }
+
+    /// Waits until the server log file contains `needle`, returning its text.
+    pub fn wait_for_log_file(&self, needle: &str, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let text = self.log_file_text();
+            if text.contains(needle) {
+                return text;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "log file did not contain {:?} before the timeout:\n{}",
+                    needle, text
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
 }
 
 impl Drop for ServerHandle {
@@ -77,6 +117,12 @@ pub fn spawn_server() -> ServerHandle {
 /// Spawns a server with a custom config (spawn_custom_server in Python).
 /// The HTTP_PORT in the config is overridden with a free port.
 pub fn spawn_server_with_config(config: &Value) -> ServerHandle {
+    spawn_server_with_config_env(config, &[])
+}
+
+/// Spawns a server with a custom config and extra environment variables
+/// (e.g. RH_PROBE_TIME_LIMIT_SECS to shorten a probe budget in a test).
+pub fn spawn_server_with_config_env(config: &Value, env: &[(&str, &str)]) -> ServerHandle {
     let bin = env!("CARGO_BIN_EXE_rh-server");
     let port = free_port();
     let data_dir = std::env::temp_dir().join(format!(
@@ -92,10 +138,15 @@ pub fn spawn_server_with_config(config: &Value) -> ServerHandle {
         }
     }
     std::fs::write(data_dir.join("config.json"), cfg.to_string()).unwrap();
-    build_handle(bin, port, data_dir)
+    build_handle(bin, port, data_dir, env)
 }
 
-fn build_handle(bin: &str, port: u16, data_dir: std::path::PathBuf) -> ServerHandle {
+fn build_handle(
+    bin: &str,
+    port: u16,
+    data_dir: std::path::PathBuf,
+    env: &[(&str, &str)],
+) -> ServerHandle {
     let log_path = data_dir.join("server_test.log");
     let data_dir = std::env::temp_dir().join(format!(
         "rh_rs_proto_{}_{}",
@@ -121,13 +172,15 @@ fn build_handle(bin: &str, port: u16, data_dir: std::path::PathBuf) -> ServerHan
     }
 
     let log_file = std::fs::File::create(&log_path).unwrap();
-    let child = Command::new(bin)
-        .env("RH_DATA_DIR", &data_dir)
+    let mut cmd = Command::new(bin);
+    cmd.env("RH_DATA_DIR", &data_dir)
         .env("RH_NODES", "8")
         .stdout(Stdio::from(log_file.try_clone().unwrap()))
-        .stderr(Stdio::from(log_file))
-        .spawn()
-        .expect("failed to spawn server");
+        .stderr(Stdio::from(log_file));
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    let child = cmd.spawn().expect("failed to spawn server");
 
     let mut handle = ServerHandle {
         base_url: format!("http://127.0.0.1:{}", port),
@@ -503,4 +556,62 @@ pub fn base64_encode(data: &[u8]) -> String {
         out.push(if chunk.len() > 2 { CHARS[n as usize & 63] as char } else { '=' });
     }
     out
+}
+
+/// A fake C5MK eight-seat node board on a pty (tests/fixtures/fake_c5mk.py):
+/// it creates a pty pair and serves the RotorHazard node protocol until
+/// killed.
+pub struct FakeC5mkBoard {
+    child: Child,
+    pub port: String,
+}
+
+impl Drop for FakeC5mkBoard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+/// Starts tests/fixtures/fake_c5mk.py (seats=8, API 36) and returns its pty.
+pub fn start_fake_c5mk_board() -> FakeC5mkBoard {
+    let dir = std::env::temp_dir().join(format!(
+        "rh_fake_c5mk_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let port_file = dir.join("port");
+    let log = dir.join("board.json");
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_c5mk.py");
+    let python = std::env::var("PYTHON_BIN").unwrap_or_else(|_| "python3".to_string());
+    let child = Command::new(&python)
+        .arg(script)
+        .arg("--port-file")
+        .arg(&port_file)
+        .arg("--log")
+        .arg(&log)
+        .arg("--seats")
+        .arg("8")
+        .arg("--api")
+        .arg("36")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn fake_c5mk.py");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&port_file) {
+            let port = text.trim().to_string();
+            if !port.is_empty() {
+                return FakeC5mkBoard { child, port };
+            }
+        }
+        if Instant::now() > deadline {
+            panic!("fake board did not create its pty (python: {})", python);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }

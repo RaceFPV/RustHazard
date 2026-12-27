@@ -630,7 +630,9 @@ impl ScanPort {
             return Ok(());
         }
         self.close_locked();
-        let discovered = crate::serial::discover_nodes(std::slice::from_ref(&self.port), None);
+        // serial_node.discover(..., ports=[self.port]): a port added at runtime
+        let discovered =
+            crate::serial::discover_runtime_nodes(std::slice::from_ref(&self.port), None);
         let mut nodes: Vec<ScanNode> = Vec::new();
         for (idx, serial_node) in discovered.into_iter().enumerate() {
             if serial_node.api_level < 18 {

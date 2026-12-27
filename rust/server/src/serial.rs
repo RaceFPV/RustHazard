@@ -3,8 +3,10 @@
 //! payload, checksum) over a serial port.
 
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tracing::{debug, info, warn};
+use std::time::Duration;
+use tracing::{debug, error, info, warn};
 
 // -- RH node command codes (RHInterface.py) --
 // Some commands are not exercised by the server yet but are kept as
@@ -42,6 +44,52 @@ pub const TEXT_REPLY_MAX_BYTES: usize = 8192;
 /// serial_node.BOOTLOADER_CHILL_TIME: delay for USB to switch from bootloader
 /// to serial mode
 pub const BOOTLOADER_CHILL_TIME: f64 = 2.0;
+
+//
+// Probing of a port added at runtime: the blocking calls are done on a worker
+// thread and are limited in time, so that a device that is not a node (or is
+// in a bad state) can't stall the server (serial_node.py PROBE_* / ProbeSerial).
+//
+/// serial_node.PROBE_TIME_LIMIT_SECS: limit for finding a node on a port
+pub const PROBE_TIME_LIMIT_SECS: f64 = 30.0;
+/// serial_node.PROBE_OPEN_LIMIT_SECS: limit for opening the port (slow if Bluetooth)
+pub const PROBE_OPEN_LIMIT_SECS: f64 = 20.0;
+/// serial_node.PROBE_IO_LIMIT_SECS: limit for closing the port, or for one transfer
+pub const PROBE_IO_LIMIT_SECS: f64 = 5.0;
+/// serial_node.PROBE_MIN_LIMIT_SECS: a call is given at least this time
+pub const PROBE_MIN_LIMIT_SECS: f64 = 1.0;
+/// serial_node.PROBE_THREAD_IO: reads and writes block the server only on Windows
+pub const PROBE_THREAD_IO: bool = cfg!(windows);
+
+/// The probe time limits (serial_node.PROBE_* module constants).  The Python
+/// tests patch those constants; here the values can be overridden through the
+/// RH_PROBE_* environment variables for the integration tests.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProbeLimits {
+    pub time_limit_secs: f64,
+    pub open_limit_secs: f64,
+    pub io_limit_secs: f64,
+    pub min_limit_secs: f64,
+}
+
+fn probe_limit_env(name: &str, default: f64) -> f64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(default)
+}
+
+impl Default for ProbeLimits {
+    fn default() -> Self {
+        ProbeLimits {
+            time_limit_secs: probe_limit_env("RH_PROBE_TIME_LIMIT_SECS", PROBE_TIME_LIMIT_SECS),
+            open_limit_secs: probe_limit_env("RH_PROBE_OPEN_LIMIT_SECS", PROBE_OPEN_LIMIT_SECS),
+            io_limit_secs: probe_limit_env("RH_PROBE_IO_LIMIT_SECS", PROBE_IO_LIMIT_SECS),
+            min_limit_secs: probe_limit_env("RH_PROBE_MIN_LIMIT_SECS", PROBE_MIN_LIMIT_SECS),
+        }
+    }
+}
 
 #[allow(dead_code)]
 /// Node API 36+: does the RX module hold the frequency we just wrote?
@@ -288,6 +336,9 @@ pub struct SerialNode {
     /// monotonic time before which the port is not used (after a node restart
     /// or reopen, serial_node.rh_ready_time)
     ready_time: Arc<Mutex<f64>>,
+    /// serial_node.ProbeSerial state while a runtime-added port is probed
+    /// (None for a normally opened port, and cleared by end_probe())
+    probe: Option<Arc<ProbeShared>>,
 }
 
 impl Clone for SerialNode {
@@ -317,6 +368,7 @@ impl Clone for SerialNode {
                 self.reopen_count.load(std::sync::atomic::Ordering::Relaxed),
             ),
             ready_time: self.ready_time.clone(),
+            probe: self.probe.clone(),
         }
     }
 }
@@ -599,6 +651,23 @@ impl SerialNode {
         self.set_restarted_with(BOOTLOADER_CHILL_TIME);
     }
 
+    /// serial_node.ProbeSerial.rh_stuck: True if a probe call did not return
+    /// in time; the port is not used any more.
+    pub fn probe_stuck(&self) -> bool {
+        self.probe
+            .as_ref()
+            .map(|p| p.stuck.load(Ordering::Relaxed))
+            .unwrap_or(false)
+    }
+
+    /// serial_node.ProbeSerial.end_probe: the port is a normal serial port
+    /// from now on.
+    pub fn end_probe(&self) {
+        if let Some(p) = &self.probe {
+            *p.deadline.lock().unwrap() = None;
+        }
+    }
+
     /// Raw write for the scanner-mode protocols (serial_node.py raw_write).
     pub fn raw_write(&self, data: &[u8]) -> bool {
         let mut guard = self.serial.lock().unwrap();
@@ -709,17 +778,372 @@ impl SerialNode {
     }
 }
 
-fn open_port(port_path: &str, baud: u32) -> Option<Box<dyn serialport::SerialPort>> {
-    match serialport::new(port_path, baud)
-        .timeout(std::time::Duration::from_millis(250))
-        .open()
-    {
-        Ok(sp) => Some(sp),
-        Err(e) => {
-            debug!("Cannot open {}: {}", port_path, e);
-            None
+/// serial_node.ProbeSerial shared state: the probe deadline is cleared by
+/// `end_probe()` and the stuck flag is set when a call does not return in time.
+struct ProbeShared {
+    /// serial_node.ProbeSerial.rh_probe_deadline: time when the probing is to end
+    deadline: Mutex<Option<f64>>,
+    /// serial_node.ProbeSerial.rh_stuck: True if a call did not return in time
+    stuck: AtomicBool,
+}
+
+/// serial_node.ProbeSerial._run: the time limit for one call is
+/// `max(PROBE_MIN_LIMIT_SECS, min(limit_secs, probe_deadline - now))`.
+fn probe_call_limit(limit_secs: f64, deadline: f64, now: f64, min_secs: f64) -> f64 {
+    min_secs.max(limit_secs.min(deadline - now))
+}
+
+/// serial_node.ProbeSerial._run: runs `func` on a worker thread while a probe
+/// deadline is active, so that a blocking call (open/close, and reads/writes
+/// on Windows) cannot stall the server.  On timeout the port is marked stuck
+/// and the call fails with "Port <port> is not responding".
+fn run_probe_call<T, F>(
+    port: &str,
+    deadline: Option<f64>,
+    limit_secs: f64,
+    min_secs: f64,
+    stuck: &AtomicBool,
+    now: f64,
+    func: F,
+) -> std::io::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> std::io::Result<T> + Send + 'static,
+{
+    let Some(deadline) = deadline else {
+        return func();
+    };
+    if stuck.load(Ordering::Relaxed) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("Port {} is not responding", port),
+        ));
+    }
+    let limit_secs = probe_call_limit(limit_secs, deadline, now, min_secs);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(func());
+    });
+    match rx.recv_timeout(Duration::from_secs_f64(limit_secs.max(0.0))) {
+        Ok(result) => result,
+        Err(_) => {
+            stuck.store(true, Ordering::Relaxed);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("Port {} is not responding", port),
+            ))
         }
     }
+}
+
+/// serial_node.ProbeSerial: a serial port that is being checked for a node.
+/// The blocking calls are done on a worker thread and limited in time while a
+/// probe deadline is set; after `end_probe()` the port is a normal serial port.
+pub struct ProbeSerial {
+    inner: Arc<Mutex<Option<Box<dyn serialport::SerialPort>>>>,
+    port: String,
+    shared: Arc<ProbeShared>,
+    limits: ProbeLimits,
+}
+
+impl ProbeSerial {
+    fn new(
+        sp: Box<dyn serialport::SerialPort>,
+        port: &str,
+        shared: Arc<ProbeShared>,
+        limits: ProbeLimits,
+    ) -> Self {
+        ProbeSerial {
+            inner: Arc::new(Mutex::new(Some(sp))),
+            port: port.to_string(),
+            shared,
+            limits,
+        }
+    }
+
+    fn with_inner<T>(
+        &self,
+        func: impl FnOnce(&mut dyn serialport::SerialPort) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let mut guard = self.inner.lock().unwrap();
+        match guard.as_mut() {
+            Some(sp) => func(sp.as_mut()),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "Serial port is closed",
+            )),
+        }
+    }
+
+    fn sp_result<T>(
+        &self,
+        func: impl FnOnce(&mut dyn serialport::SerialPort) -> serialport::Result<T>,
+    ) -> serialport::Result<T> {
+        self.with_inner(|sp| func(sp).map_err(std::io::Error::from))
+            .map_err(serialport::Error::from)
+    }
+
+    /// serial_node.ProbeSerial._run: `func` runs directly when no probe is
+    /// active (or on a worker thread with the per-call time limit).
+    fn run_limited<T, F>(&self, limit_secs: f64, func: F) -> std::io::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut dyn serialport::SerialPort) -> std::io::Result<T> + Send + 'static,
+    {
+        let deadline = *self.shared.deadline.lock().unwrap();
+        let inner = self.inner.clone();
+        let shared = self.shared.clone();
+        let call = move || {
+            let result = {
+                let mut guard = inner.lock().unwrap();
+                match guard.as_mut() {
+                    Some(sp) => func(sp.as_mut()),
+                    None => Err(std::io::Error::new(
+                        std::io::ErrorKind::NotConnected,
+                        "Serial port is closed",
+                    )),
+                }
+            };
+            // ProbeSerial._run `finally`: returned too late, close the port
+            if shared.stuck.load(Ordering::Relaxed) {
+                if let Ok(mut guard) = inner.lock() {
+                    *guard = None;
+                }
+            }
+            result
+        };
+        run_probe_call(
+            &self.port,
+            deadline,
+            limit_secs,
+            self.limits.min_limit_secs,
+            &self.shared.stuck,
+            crate::state::monotonic(),
+            call,
+        )
+    }
+}
+
+impl std::io::Read for ProbeSerial {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !PROBE_THREAD_IO {
+            return self.with_inner(|sp| sp.read(buf));
+        }
+        let len = buf.len();
+        let data = self.run_limited(self.limits.io_limit_secs, move |sp| {
+            let mut tmp = vec![0u8; len];
+            let n = sp.read(&mut tmp)?;
+            tmp.truncate(n);
+            Ok(tmp)
+        })?;
+        buf[..data.len()].copy_from_slice(&data);
+        Ok(data.len())
+    }
+}
+
+impl std::io::Write for ProbeSerial {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if !PROBE_THREAD_IO {
+            return self.with_inner(|sp| sp.write(buf));
+        }
+        let data = buf.to_vec();
+        self.run_limited(self.limits.io_limit_secs, move |sp| sp.write(&data))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.with_inner(|sp| sp.flush())
+    }
+}
+
+impl serialport::SerialPort for ProbeSerial {
+    fn name(&self) -> Option<String> {
+        Some(self.port.clone())
+    }
+
+    fn baud_rate(&self) -> serialport::Result<u32> {
+        self.sp_result(|sp| sp.baud_rate())
+    }
+
+    fn data_bits(&self) -> serialport::Result<serialport::DataBits> {
+        self.sp_result(|sp| sp.data_bits())
+    }
+
+    fn flow_control(&self) -> serialport::Result<serialport::FlowControl> {
+        self.sp_result(|sp| sp.flow_control())
+    }
+
+    fn parity(&self) -> serialport::Result<serialport::Parity> {
+        self.sp_result(|sp| sp.parity())
+    }
+
+    fn stop_bits(&self) -> serialport::Result<serialport::StopBits> {
+        self.sp_result(|sp| sp.stop_bits())
+    }
+
+    fn timeout(&self) -> Duration {
+        let guard = self.inner.lock().unwrap();
+        match guard.as_ref() {
+            Some(sp) => sp.timeout(),
+            None => Duration::from_millis(250),
+        }
+    }
+
+    fn set_baud_rate(&mut self, baud_rate: u32) -> serialport::Result<()> {
+        self.sp_result(|sp| sp.set_baud_rate(baud_rate))
+    }
+
+    fn set_data_bits(&mut self, data_bits: serialport::DataBits) -> serialport::Result<()> {
+        self.sp_result(|sp| sp.set_data_bits(data_bits))
+    }
+
+    fn set_flow_control(
+        &mut self,
+        flow_control: serialport::FlowControl,
+    ) -> serialport::Result<()> {
+        self.sp_result(|sp| sp.set_flow_control(flow_control))
+    }
+
+    fn set_parity(&mut self, parity: serialport::Parity) -> serialport::Result<()> {
+        self.sp_result(|sp| sp.set_parity(parity))
+    }
+
+    fn set_stop_bits(&mut self, stop_bits: serialport::StopBits) -> serialport::Result<()> {
+        self.sp_result(|sp| sp.set_stop_bits(stop_bits))
+    }
+
+    fn set_timeout(&mut self, timeout: Duration) -> serialport::Result<()> {
+        self.sp_result(|sp| sp.set_timeout(timeout))
+    }
+
+    fn write_request_to_send(&mut self, level: bool) -> serialport::Result<()> {
+        self.sp_result(|sp| sp.write_request_to_send(level))
+    }
+
+    fn write_data_terminal_ready(&mut self, level: bool) -> serialport::Result<()> {
+        self.sp_result(|sp| sp.write_data_terminal_ready(level))
+    }
+
+    fn read_clear_to_send(&mut self) -> serialport::Result<bool> {
+        self.sp_result(|sp| sp.read_clear_to_send())
+    }
+
+    fn read_data_set_ready(&mut self) -> serialport::Result<bool> {
+        self.sp_result(|sp| sp.read_data_set_ready())
+    }
+
+    fn read_ring_indicator(&mut self) -> serialport::Result<bool> {
+        self.sp_result(|sp| sp.read_ring_indicator())
+    }
+
+    fn read_carrier_detect(&mut self) -> serialport::Result<bool> {
+        self.sp_result(|sp| sp.read_carrier_detect())
+    }
+
+    fn bytes_to_read(&self) -> serialport::Result<u32> {
+        self.sp_result(|sp| sp.bytes_to_read())
+    }
+
+    fn bytes_to_write(&self) -> serialport::Result<u32> {
+        self.sp_result(|sp| sp.bytes_to_write())
+    }
+
+    fn clear(&self, buffer_to_clear: serialport::ClearBuffer) -> serialport::Result<()> {
+        if !PROBE_THREAD_IO {
+            return self.sp_result(|sp| sp.clear(buffer_to_clear));
+        }
+        self.run_limited(self.limits.io_limit_secs, move |sp| {
+            sp.clear(buffer_to_clear).map_err(std::io::Error::from)
+        })
+        .map_err(serialport::Error::from)
+    }
+
+    fn try_clone(&self) -> serialport::Result<Box<dyn serialport::SerialPort>> {
+        let mut guard = self.inner.lock().unwrap();
+        match guard.as_mut() {
+            Some(sp) => sp.try_clone(),
+            None => Err(serialport::Error::new(
+                serialport::ErrorKind::InvalidInput,
+                "Serial port is closed",
+            )),
+        }
+    }
+
+    fn set_break(&self) -> serialport::Result<()> {
+        self.sp_result(|sp| sp.set_break())
+    }
+
+    fn clear_break(&self) -> serialport::Result<()> {
+        self.sp_result(|sp| sp.clear_break())
+    }
+}
+
+impl Drop for ProbeSerial {
+    fn drop(&mut self) {
+        if self.shared.stuck.load(Ordering::Relaxed) {
+            return; // (the worker thread closes it)
+        }
+        let deadline = *self.shared.deadline.lock().unwrap();
+        if deadline.is_none() {
+            *self.inner.lock().unwrap() = None;
+            return;
+        }
+        // serial_node.ProbeSerial._discard_and_close: unsent data can delay
+        // the close
+        let _ = self.run_limited(self.limits.io_limit_secs, |sp| {
+            let _ = sp.clear(serialport::ClearBuffer::Output);
+            Ok(())
+        });
+        if !self.shared.stuck.load(Ordering::Relaxed) {
+            *self.inner.lock().unwrap() = None;
+        }
+    }
+}
+
+fn open_port(port_path: &str, baud: u32) -> std::io::Result<Box<dyn serialport::SerialPort>> {
+    serialport::new(port_path, baud)
+        .timeout(Duration::from_millis(250))
+        .open()
+        .map_err(std::io::Error::from)
+}
+
+/// Opens a port for probing: with a probe deadline the open is done on a
+/// worker thread limited by PROBE_OPEN_LIMIT_SECS (serial_node.new_port_obj
+/// with ProbeSerial / open_serial_port).
+fn open_port_for_probe(
+    port_path: &str,
+    baud: u32,
+    probe_deadline: Option<f64>,
+    limits: &ProbeLimits,
+) -> std::io::Result<(Box<dyn serialport::SerialPort>, Option<Arc<ProbeShared>>)> {
+    let Some(deadline) = probe_deadline else {
+        return Ok((open_port(port_path, baud)?, None));
+    };
+    let shared = Arc::new(ProbeShared {
+        deadline: Mutex::new(Some(deadline)),
+        stuck: AtomicBool::new(false),
+    });
+    let worker_shared = shared.clone();
+    let path = port_path.to_string();
+    let sp = run_probe_call(
+        port_path,
+        Some(deadline),
+        limits.open_limit_secs,
+        limits.min_limit_secs,
+        &shared.stuck,
+        crate::state::monotonic(),
+        move || {
+            let sp = open_port(&path, baud)?;
+            if worker_shared.stuck.load(Ordering::Relaxed) {
+                // returned too late: close the port
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("Port {} is not responding", path),
+                ));
+            }
+            Ok(sp)
+        },
+    )?;
+    Ok((sp, Some(shared)))
 }
 
 /// Reads and validates the revision code.  Returns the API level when
@@ -764,6 +1188,66 @@ fn port_cache_key(port: &str) -> String {
     port.trim_start_matches("/dev/").to_string()
 }
 
+/// Options mirroring serial_node.discover()'s arguments.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DiscoverOptions {
+    /// serial_node.discover(..., ports=...): ports given at runtime; their
+    /// failures are reported to the user (WARNING) and probing is limited by
+    /// PROBE_TIME_LIMIT_SECS with a ProbeSerial wrapper.
+    pub runtime_ports: bool,
+    /// serial_node.discover(..., isS32BPillFlag=...): the board is an S32_BPill
+    pub is_s32_bpill: bool,
+}
+
+/// serial_node.discover(): a missing port is logged as a warning, unless it
+/// is the port of the S32_BPill; other failures use fail_log_level (WARNING
+/// for ports added at runtime, ERROR for configured ports).
+fn discover_failure_is_warning(port: &str, options: DiscoverOptions) -> bool {
+    let missing_flag = !((options.is_s32_bpill
+        && crate::serial_ports::is_onboard_uart_port(port))
+        || crate::serial_ports::port_present(port, 0.0));
+    missing_flag || options.runtime_ports
+}
+
+fn log_discover_failure(port: &str, err: &str, options: DiscoverOptions) {
+    if discover_failure_is_warning(port, options) {
+        warn!(
+            "Error initializing configured serial node '{}':  {}",
+            port, err
+        );
+    } else {
+        error!(
+            "Error initializing configured serial node '{}':  {}",
+            port, err
+        );
+    }
+}
+
+/// serial_node.discover(): fail_log_level — WARNING for ports added at
+/// runtime (their failure is reported to the user), ERROR for configured ports.
+fn log_discover_fail_level(options: DiscoverOptions, message: &str) {
+    if options.runtime_ports {
+        warn!("{}", message);
+    } else {
+        error!("{}", message);
+    }
+}
+
+/// serial_node.discover(..., ports=[...]): ports added at runtime.
+pub fn discover_runtime_nodes(
+    port_paths: &[String],
+    cache_path: Option<&std::path::Path>,
+) -> Vec<SerialNode> {
+    discover_nodes_with(
+        port_paths,
+        cache_path,
+        DiscoverOptions {
+            runtime_ports: true,
+            is_s32_bpill: false,
+        },
+    )
+}
+
 /// Discovers RH serial nodes on the given port paths, mirroring
 /// serial_node.py discover(): tries each baud rate, validates the
 /// revision-code verification byte, and expands multi-node processors
@@ -772,9 +1256,20 @@ fn port_cache_key(port: &str) -> String {
 /// When `cache_path` is given, the last successful baud per port is
 /// persisted there and tried first on the next discovery, falling back
 /// to the standard SERIAL_BAUD_RATES order on failure.
-pub fn discover_nodes(
+pub fn discover_nodes_with(
     port_paths: &[String],
     cache_path: Option<&std::path::Path>,
+    options: DiscoverOptions,
+) -> Vec<SerialNode> {
+    discover_nodes_limits(port_paths, cache_path, options, ProbeLimits::default())
+}
+
+/// discover_nodes_with with explicit probe limits (serial_node.PROBE_*).
+pub fn discover_nodes_limits(
+    port_paths: &[String],
+    cache_path: Option<&std::path::Path>,
+    options: DiscoverOptions,
+    limits: ProbeLimits,
 ) -> Vec<SerialNode> {
     let mut baud_cache: std::collections::HashMap<String, u32> = cache_path
         .map(load_baud_cache)
@@ -793,17 +1288,45 @@ pub fn discover_nodes(
                 baud_order.push(b);
             }
         }
-        let mut node_opt: Option<SerialNode> = None;
+        // serial_node.discover: probe_deadline is set for a port added at runtime
+        let probe_deadline = if options.runtime_ports {
+            Some(crate::state::monotonic() + limits.time_limit_secs)
+        } else {
+            None
+        };
+        let mut found = false;
+        let mut failure: Option<String> = None;
         'bauds: for baud in baud_order {
             for attempt in 0..4u32 {
-                let sp = match open_port(port_path, baud) {
-                    Some(sp) => sp,
-                    None => break 'bauds, // port not openable; no baud will help
-                };
+                if let Some(deadline) = probe_deadline {
+                    if crate::state::monotonic() >= deadline {
+                        failure = Some(format!(
+                            "no node found within {:.0} seconds",
+                            limits.time_limit_secs
+                        ));
+                        break 'bauds;
+                    }
+                }
+                let (sp, probe) =
+                    match open_port_for_probe(port_path, baud, probe_deadline, &limits) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            failure = Some(e.to_string());
+                            break 'bauds; // port not openable; no baud will help
+                        }
+                    };
                 // delay after open (bootloader chill / node boot)
-                std::thread::sleep(std::time::Duration::from_millis(
-                    100u64 + attempt as u64 * 100,
-                ));
+                std::thread::sleep(Duration::from_millis(100 + attempt as u64 * 100));
+                let serial: Arc<Mutex<Option<Box<dyn serialport::SerialPort>>>> = match &probe {
+                    Some(shared) => Arc::new(Mutex::new(Some(Box::new(ProbeSerial::new(
+                        sp,
+                        port_path,
+                        shared.clone(),
+                        limits,
+                    ))
+                        as Box<dyn serialport::SerialPort>))),
+                    None => Arc::new(Mutex::new(Some(sp))),
+                };
                 let node = SerialNode {
                     port: port_path.clone(),
                     node_index: nodes.len(),
@@ -818,7 +1341,8 @@ pub fn discover_nodes(
                     enter_at_level: 0,
                     exit_at_level: 0,
                     baud,
-                    serial: Arc::new(Mutex::new(Some(sp))),
+                    serial,
+                    probe,
                     loop_time: std::sync::atomic::AtomicU32::new(0),
                     scan_hold: std::sync::atomic::AtomicBool::new(false),
                     reopen_count: std::sync::atomic::AtomicU32::new(0),
@@ -827,9 +1351,14 @@ pub fn discover_nodes(
                 if let Some(ser) = node.serial.lock().unwrap().as_mut() {
                     let _ = ser.clear(serialport::ClearBuffer::Input);
                 }
-                let api_level = match probe_api_level(&node) {
-                    Some(v) => v,
-                    None => continue, // retry with a longer delay
+                let api_level = probe_api_level(&node);
+                if node.probe_stuck() {
+                    // serial_node.discover: if getattr(node_serial_obj, 'rh_stuck', False)
+                    failure = Some("port is not responding".to_string());
+                    break 'bauds;
+                }
+                let Some(api_level) = api_level else {
+                    continue; // retry with a longer delay
                 };
 
                 // multi-node processors (api >= 32)
@@ -839,9 +1368,25 @@ pub fn discover_nodes(
                         let c = d[0] as i32;
                         if (0..=32).contains(&c) {
                             multi_count = c;
+                        } else {
+                            log_discover_fail_level(
+                                options,
+                                &format!(
+                                    "Bad READ_MULTINODE_COUNT value fetched from serial node:  {}",
+                                    c
+                                ),
+                            );
                         }
                     }
                 }
+                if node.probe_stuck() {
+                    failure = Some("port is not responding".to_string());
+                    break 'bauds;
+                }
+
+                // serial_node.discover: end_probe() — the port is a normal
+                // serial port again once a node has been found
+                node.end_probe();
 
                 let mut base = node.clone();
                 base.api_level = api_level;
@@ -889,6 +1434,7 @@ pub fn discover_nodes(
                         "Serial node (with zero modules) found at {} (baud {}, API {}, fw {})",
                         port_path, baud, api_level, base.firmware_version
                     );
+                    found = true;
                     baud_cache.insert(port_cache_key(port_path), baud);
                     cache_dirty = true;
                     break 'bauds; // nothing to race on; do not add
@@ -919,15 +1465,20 @@ pub fn discover_nodes(
                         nodes.push(slot_node);
                     }
                 }
-                node_opt = Some(base.clone());
+                found = true;
                 drop(base);
                 baud_cache.insert(port_cache_key(port_path), baud);
                 cache_dirty = true;
                 break 'bauds;
             }
         }
-        if node_opt.is_none() {
-            warn!("Unable to fetch revision code for serial node at \"{}\"", port_path);
+        if !found {
+            if let Some(err) = failure {
+                // serial_node.discover: except SERIAL_PORT_ERRORS + (ValueError,)
+                log_discover_failure(port_path, &err, options);
+            } else {
+                warn!("Unable to fetch revision code for serial node at \"{}\"", port_path);
+            }
         }
     }
     if cache_dirty {
@@ -1273,5 +1824,156 @@ mod tests {
         let seat = FakeSeat::with_api(20);
         assert!(set_frequency_verified(&seat, 0));
         assert_eq!(frequency_writes(&seat), vec![pack_16(5800)]);
+    }
+
+    // -- probing a runtime-added port (serial_node.py ProbeSerial) ------------
+
+    #[test]
+    fn probe_call_limit_is_clamped_to_the_probe_deadline() {
+        // serial_node.ProbeSerial._run:
+        //   limit_secs = max(PROBE_MIN_LIMIT_SECS, min(limit_secs, deadline - now))
+        assert_eq!(probe_call_limit(5.0, 100.0, 96.0, 1.0), 4.0);
+        assert_eq!(probe_call_limit(5.0, 100.0, 92.0, 1.0), 5.0);
+        assert_eq!(probe_call_limit(20.0, 100.0, 98.0, 1.0), 2.0);
+        // past the deadline a call still gets the minimum time
+        assert_eq!(probe_call_limit(5.0, 100.0, 101.0, 1.0), 1.0);
+        assert_eq!(probe_call_limit(0.5, 100.0, 99.0, 0.2), 0.5);
+    }
+
+    #[test]
+    fn probe_call_without_deadline_runs_directly() {
+        let stuck = AtomicBool::new(false);
+        let result = run_probe_call("port", None, 0.05, 0.05, &stuck, 0.0, || Ok(42));
+        assert_eq!(result.unwrap(), 42);
+        assert!(!stuck.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn probe_call_passes_through_the_worker_error() {
+        let stuck = AtomicBool::new(false);
+        let result: std::io::Result<()> = run_probe_call(
+            "port",
+            Some(10.0),
+            5.0,
+            1.0,
+            &stuck,
+            10.0,
+            || Err(std::io::Error::new(std::io::ErrorKind::NotFound, "boom")),
+        );
+        let err = result.expect_err("worker error must propagate");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(err.to_string(), "boom");
+        assert!(!stuck.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn probe_call_that_does_not_return_in_time_marks_the_port_stuck() {
+        let stuck = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let result: std::io::Result<()> = run_probe_call(
+            "/dev/ttyUSB0",
+            Some(10.0),
+            5.0,
+            0.05,
+            &stuck,
+            10.0,
+            || {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(())
+            },
+        );
+        let err = result.expect_err("a slow call must fail");
+        assert!(err.to_string().contains("/dev/ttyUSB0 is not responding"));
+        assert!(stuck.load(Ordering::Relaxed));
+        assert!(started.elapsed() < Duration::from_millis(250));
+    }
+
+    #[test]
+    fn probe_call_uses_the_deadline_as_the_budget() {
+        // a call limited by the remaining probe time, not by the per-call
+        // limit (5 s): with 50 ms left it must give up quickly
+        let stuck = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let result: std::io::Result<()> = run_probe_call(
+            "port",
+            Some(10.0),
+            5.0,
+            0.05,
+            &stuck,
+            9.95,
+            || {
+                std::thread::sleep(Duration::from_millis(400));
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_millis(250));
+    }
+
+    #[test]
+    fn probe_call_refuses_after_the_port_is_stuck() {
+        let stuck = AtomicBool::new(true);
+        let result: std::io::Result<u8> = run_probe_call(
+            "port",
+            Some(10.0),
+            5.0,
+            1.0,
+            &stuck,
+            10.0,
+            || panic!("must not run on a stuck port"),
+        );
+        assert!(result.is_err());
+    }
+
+    // -- missing-port log level (serial_node.discover) ------------------------
+
+    #[test]
+    fn missing_port_is_logged_as_warning_unless_s32_bpill_onboard_uart() {
+        // the four cases of test_missing_port_log_level in
+        // src/tests/test_socket_ports.py
+        let configured = DiscoverOptions {
+            runtime_ports: false,
+            is_s32_bpill: false,
+        };
+        let s32 = DiscoverOptions {
+            runtime_ports: false,
+            is_s32_bpill: true,
+        };
+        let runtime = DiscoverOptions {
+            runtime_ports: true,
+            is_s32_bpill: false,
+        };
+        assert!(discover_failure_is_warning("/dev/ttyAMA97", configured));
+        assert!(!discover_failure_is_warning("/dev/ttyAMA97", s32));
+        assert!(discover_failure_is_warning("/dev/ttyACM97", s32));
+        assert!(discover_failure_is_warning("/dev/ttyACM97", runtime));
+
+        // a present port that fails is a real failure: ERROR when configured,
+        // WARNING when added at runtime (never "missing")
+        let dir = std::env::temp_dir().join(format!("rh_probe_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let present = dir.join("port");
+        std::fs::write(&present, b"").unwrap();
+        let present = present.to_string_lossy().to_string();
+        assert!(!discover_failure_is_warning(&present, configured));
+        assert!(discover_failure_is_warning(&present, runtime));
+        assert!(!discover_failure_is_warning(&present, s32));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_port_discovery_returns_immediately() {
+        let paths = vec!["/dev/rh-no-such-port".to_string()];
+        let started = std::time::Instant::now();
+        let nodes = discover_nodes_with(
+            &paths,
+            None,
+            DiscoverOptions {
+                runtime_ports: true,
+                is_s32_bpill: false,
+            },
+        );
+        assert!(nodes.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
