@@ -1,4 +1,4 @@
-# RotorHazard — Rust server
+# RustHazard — RotorHazard server in Rust
 
 A Rust drone racing server.
 
@@ -11,8 +11,8 @@ The Python source in `src/server/` and `src/interface/` is kept as the
 reference specification — the sync pipeline tracks upstream changes to
 it and ports behavioral differences to Rust.
 
-This is a Rust implementation of the RotorHazard server, maintained
-as part of the RotorHazard project.
+RustHazard is an independent project, not affiliated with or endorsed by the
+[RotorHazard](https://github.com/RotorHazard/RotorHazard) project.
 
 ## Status
 

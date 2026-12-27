@@ -11,8 +11,8 @@
 #   LLM_STYLE      openai | anthropic (inferred from the URL otherwise)
 #
 # Delivery:
-#   SYNC_MODE=pr     (default) commit to upstream-sync/<sha>, open a PR to rust
-#   SYNC_MODE=push   commit straight to rust (old behaviour)
+#   SYNC_MODE=pr     (default) commit to upstream-sync/<sha>, open a PR to main
+#   SYNC_MODE=push   commit straight to main (old behaviour)
 #   GITHUB_TOKEN     required for PR mode (needs pull-requests: write)
 #   PYTHON_BIN       interpreter for the cross-validation suite
 #                    (default python3; use ~/.venvs/rh/bin/python locally,
@@ -35,7 +35,7 @@ LOG_PREFIX="[upstream-sync]"
 TRUSTED_CONTRIBUTORS="${TRUSTED_CONTRIBUTORS:-2Turbulent,Alessandro Fiorillo,Andrey Zhereshchin,Arnaud M,Bryce Gruber,Dan Vogel,David Just,Diez B. Roggisch,E Thomas,Eduardo,Glenn Pringle,Hazard Creative,HazardCreative,J Ro,Jens Hofmann,JosepBC,KennyVDSypt,Klaas Schoute,Klaus Michael,Licardo,Louis Hitchcock,Mark Hale,Master92,Nandox7,Paulo Jesus,RaceFPV,Ramon Hernandez Roldan,Rodrigo Cardenas,ScorpionTDL,Vigneswara Baarathi,Viki Baarathi,Vlad Kolotoff,bob9,callmeyagr,eedok,husky-koglhof,kestux75,mac@multiprotocol,pamjesus,pulquero,ryaniftron,skyfpv,szafranski,まっく まるちぷろとこる,ethomas997,i-am-grub,jrwrodgers,klaasnicolaas,rodcar125,LouisHitchcock,vkolotov}"
 MAX_OUTPUT_RATIO="${MAX_OUTPUT_RATIO:-20}"
 
-# Files the rust branch deliberately owns and rewrites. When upstream edits
+# Files the work branch deliberately owns and rewrites. When upstream edits
 # one too, the merge conflict is resolved in favour of rust instead of
 # aborting the sync; a conflict anywhere else still aborts. README.md was
 # replaced by the port's own documentation (the Python source is kept as the
@@ -55,7 +55,7 @@ die() { echo "$LOG_PREFIX ERROR: $*" >&2; exit 1; }
 
 # Merge upstream, resolving conflicts only in OURS_OWNED_PATHS.
 #
-# The rust branch owns these files outright, so keeping its copy loses nothing
+# The work branch owns these files outright, so keeping its copy loses nothing
 # upstream needs: everything else in the same merge still lands. A conflict
 # outside the list aborts, as before — this never silently picks a side for
 # code.
@@ -167,19 +167,19 @@ PYEOF
 }
 
 # Publish a merge-only outcome: no ported Rust, so no review is needed and it
-# goes straight to rust whatever SYNC_MODE says. Opening a PR for a pure
+# goes straight to main whatever SYNC_MODE says. Opening a PR for a pure
 # upstream merge would be noise.
 publish_merge() {
     local message="$1"
     git add -A
     git commit --allow-empty -m "$message"
-    git push origin rust
+    git push origin main
 }
 
 # Publish a ported change.
 #
 # SYNC_MODE=pr commits on upstream-sync/<sha> and opens a pull request against
-# `rust`, so nothing lands unreviewed. SYNC_MODE=push commits straight to rust.
+# `main`, so nothing lands unreviewed. SYNC_MODE=push commits straight to main.
 # PR mode needs GITHUB_TOKEN with pull-requests:write; if it is missing we fall
 # back to a direct push rather than throw the work away, and say so.
 publish() {
@@ -188,14 +188,14 @@ publish() {
     git commit --allow-empty -m "$message"
 
     if [ "${SYNC_MODE:-pr}" != "pr" ]; then
-        log "SYNC_MODE=push — committing directly to rust"
-        git push origin rust
+        log "SYNC_MODE=push — committing directly to main"
+        git push origin main
         return $?
     fi
 
     if [ -z "${GITHUB_TOKEN:-}" ]; then
-        log "GITHUB_TOKEN absent — cannot open a PR, pushing directly to rust"
-        git push origin rust
+        log "GITHUB_TOKEN absent — cannot open a PR, pushing directly to main"
+        git push origin main
         return $?
     fi
 
@@ -373,7 +373,7 @@ git fetch "$UPSTREAM_REMOTE" 2>/dev/null || die "fetch failed"
 
 UPSTREAM_SHA=$(git rev-parse "$UPSTREAM_REMOTE/main")
 CURRENT_BRANCH=$(git branch --show-current)
-[ "$CURRENT_BRANCH" = "rust" ] || die "must be on rust branch"
+[ "$CURRENT_BRANCH" = "main" ] || die "must be on main branch"
 
 # Once upstream's commits have been merged in, upstream/main is an ancestor of
 # HEAD -- that is the sync cursor. A marker file could be lost (cache eviction,
@@ -451,7 +451,7 @@ fi
 # unported range targets the same ref. If an open PR already carries that port,
 # the range IS ported and only awaits review; porting again spends a call and
 # then collides with the branch, which is what turned a healthy night into a
-# red run. Skip -- unless the pending branch no longer merges into rust, where
+# red run. Skip -- unless the pending branch no longer merges into main, where
 # refreshing the PR is the useful thing to do.
 if [ "${SYNC_MODE:-pr}" = "pr" ] && [ -n "${GITHUB_TOKEN:-}" ]; then
     PENDING_BRANCH="upstream-sync/${UPSTREAM_SHA:0:8}"
@@ -471,7 +471,7 @@ if [ "${SYNC_MODE:-pr}" = "pr" ] && [ -n "${GITHUB_TOKEN:-}" ]; then
             log "nothing to do; to force a re-port, close that PR and delete branch $PENDING_BRANCH"
             exit 0
         fi
-        log "pending PR $PENDING_URL no longer merges into rust -- re-porting onto current rust"
+        log "pending PR $PENDING_URL no longer merges into main -- re-porting onto current main"
     fi
 fi
 

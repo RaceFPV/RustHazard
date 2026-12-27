@@ -78,7 +78,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--branch", required=True)
     ap.add_argument("--title", default="")
-    ap.add_argument("--base", default="rust")
+    ap.add_argument("--base", default="main")
     ap.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     ap.add_argument("--find", action="store_true",
                     help="print the open PR for --branch if one exists; "

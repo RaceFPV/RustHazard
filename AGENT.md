@@ -196,19 +196,19 @@ dispatch):
 7. Gates: `cargo test --release` by **exit status**, then the Python protocol
    suite against the built release binary
 8. Stages everything (`git add -A`) and, by default, commits to
-   `upstream-sync/<sha>` and opens a **pull request** against `rust` — nothing
+   `upstream-sync/<sha>` and opens a **pull request** against `main` — nothing
    lands unreviewed. `SYNC_MODE=push` reverts to a direct push. Any gate
    failure resets the branch to the pre-merge SHA.
 
 A range that already has an open PR is not re-ported. The branch name is
 derived from the upstream SHA, so a nightly run finds the pending PR, logs its
 URL and exits 0 rather than spending a call and colliding with the existing
-branch. If that pending branch no longer merges into `rust`, the run re-ports
+branch. If that pending branch no longer merges into `main`, the run re-ports
 and force-refreshes it — the ref is a generated artifact, and a commit by
 anyone other than the sync identity is refused rather than overwritten.
 
 A merge conflict is only auto-resolved for files in `OURS_OWNED_PATHS`
-(default `README.md`, which the rust branch rewrote wholesale): the
+(default `README.md`, which the port rewrote wholesale): the
 resolver keeps rust's copy — upstream's docs in the same merge still
 land — and logs the path. Every upstream README edit used to abort the
 whole sync; a conflict in any other file still aborts and resets.
@@ -224,13 +224,13 @@ the protocol suite — are what vouch for the port. CI checks on the PR would
 need a separate fine-grained PAT; nothing is wired for that yet.
 
 Merge-only outcomes (no ported files changed, untrusted contributor, no key)
-carry no ported Rust and push straight to `rust` — they are not review
+carry no ported Rust and push straight to `main` — they are not review
 tasks. Only an actual port opens a PR.
 
 Placement rule: GitHub only loads `schedule` and `workflow_dispatch` from the
-**default branch**, which here is `main` (a 1:1 upstream mirror) while all work
-happens on `rust`. The workflow file therefore exists on both branches and the
-job checks out `ref: rust`. Deleting the copy on `main` silently disables the
+**default branch**, which here is `main` — the work branch itself. The job
+checks out `ref: main` explicitly so a dispatch from another ref still syncs
+the work branch. Deleting the workflow file from `main` silently disables the
 schedule.
 
 Security (`rust/tools/validate_port.py`, called by the script):
@@ -265,8 +265,14 @@ Escape hatches: `SKIP_LLM_PORT=1`, `SKIP_PY_SUITE=1`, `TRUSTED_CONTRIBUTORS`.
 The script is the source of truth: `generate_sync.py` (which regenerated it
 from an embedded template) has been deleted.
 
-`github.com/RaceFPV/RustHazard` is a point-in-time snapshot of the port, not an
-active remote — do not push there.
+## Repository
+
+`github.com/RaceFPV/RustHazard` is the canonical home; `main` is the work
+branch (CI: `rust-ci.yml`, releases: `rust-release.yml`, nightly upstream
+sync: `upstream-sync.yml`). `RaceFPV/RotorHazard` is the old fork of the
+Python project: its `rust` branch is frozen and its workflows are disabled.
+Use the fork only to cut upstream pull requests (branches off
+`upstream/main`, never from the fork's `main`).
 
 ## Plugin bridge (third-party plugins)
 

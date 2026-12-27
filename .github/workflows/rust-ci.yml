@@ -6,9 +6,8 @@ name: Rust CI
 
 on:
   push:
-    # rust only: `main` is a mirror that carries workflow files and no Rust
-    # tree, so a run there could only fail. Tags are rust-release.yml.
-    branches: [rust]
+    # main is the work branch; tags are handled by rust-release.yml.
+    branches: [main]
     # Only Rust code (or this workflow) is worth a runner.
     paths: ['rust/**', '.github/workflows/rust-ci.yml']
   pull_request:

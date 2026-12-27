@@ -1,13 +1,13 @@
 name: Upstream Sync
 
 # Detects upstream changes to the ported Python files, merges them, ports the
-# behavioral changes to Rust via an LLM, gates on tests, and pushes to `rust`.
+# behavioral changes to Rust via an LLM, gates on tests, and pushes to `main`.
 #
 # Placement matters: GitHub only loads `schedule` and `workflow_dispatch` from
-# the repository's DEFAULT branch, and the default here is `main` while all
-# work happens on `rust`. So this file lives on both branches and the job
-# checks out `rust` explicitly. Do not delete the copy on `main` -- without it
-# the schedule is never registered.
+# the repository's DEFAULT branch, which is `main` — the work branch itself.
+# The job checks out `main` explicitly so a dispatch from another ref still
+# syncs the work branch. Keep this file on `main` -- without it the schedule
+# is never registered.
 #
 # Configuration:
 #   secret  LLM_API_KEY     bearer token for the provider (OpenRouter by default)
@@ -39,7 +39,7 @@ on:
 
 permissions:
   contents: write
-  pull-requests: write   # the sync opens a PR instead of pushing to rust
+  pull-requests: write   # the sync opens a PR instead of pushing to main
 
 concurrency:
   group: upstream-sync
@@ -49,10 +49,10 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - name: Check out rust branch
+      - name: Check out main branch
         uses: actions/checkout@v4
         with:
-          ref: rust
+          ref: main
           fetch-depth: 0  # full history: the port diff is computed from it
           # SYNC_TOKEN (fine-grained PAT, contents + pull-requests: write)
           # makes the branch push and the PR trigger CI. With the default
@@ -66,11 +66,11 @@ jobs:
           git config user.name "upstream-sync-bot"
           git config user.email "sync@rotorhazard.local"
 
-      - name: Verify we are on the rust branch
+      - name: Verify we are on the main branch
         run: |
           branch="$(git branch --show-current)"
-          if [ "$branch" != "rust" ]; then
-            echo "::error::checked out '$branch', expected 'rust'"
+          if [ "$branch" != "main" ]; then
+            echo "::error::checked out '$branch', expected 'main'"
             exit 1
           fi
 
@@ -140,7 +140,7 @@ jobs:
           LLM_MAX_TOKENS: ${{ vars.LLM_MAX_TOKENS }}
           LLM_REASONING_EFFORT: ${{ vars.LLM_REASONING_EFFORT }}
           # PR delivery: needs pull-requests: write. SYNC_MODE=push
-          # commits straight to rust instead (empty/undefined = pr).
+          # commits straight to main instead (empty/undefined = pr).
           # The PAT matters: a GITHUB_TOKEN-opened PR never runs CI.
           GITHUB_TOKEN: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
           SYNC_MODE: ${{ vars.SYNC_MODE }}
@@ -161,5 +161,5 @@ jobs:
       - name: Report failure
         if: failure()
         run: |
-          echo "::error::Upstream sync failed — the rust branch was rolled back to its pre-merge state"
+          echo "::error::Upstream sync failed — main was rolled back to its pre-merge state"
           echo "Check the log for the failing gate: self-tests, fetch, merge, validation, cargo test, or the protocol suite."
