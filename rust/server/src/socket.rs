@@ -2926,9 +2926,16 @@ fn register_export_import_handlers(socket: SocketRef, _state: SharedState) {
                 "raceStop" => crate::race::stop_race(&state),
                 "lapsClear" => crate::race::discard_laps(&state),
                 "raceStage" => {
-                    // mirror staging: start at the primary's instant,
-                    // corrected by the secondary's clock offset
-                    crate::race::stage_race_external(&state, &_evt_args);
+                    // server.py on_cluster_event_trigger: the start instant is
+                    // the stage payload's server_start_epoch_ms; correction_ms
+                    // rides on the cluster_event_trigger message itself
+                    let start_epoch_ms = _evt_args
+                        .get("server_start_epoch_ms")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    let correction_ms =
+                        data.get("correction_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    crate::race::stage_race_external(&state, start_epoch_ms, correction_ms);
                 }
                 "raceLapRecorded" => {
                     // mirror results storage pending (results cache)

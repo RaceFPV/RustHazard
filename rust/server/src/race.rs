@@ -32,6 +32,39 @@ fn emit_race_status(state: &SharedState) {
 /// Stages a race on the current heat: emits STAGING, then schedules the
 /// start (staging tones + random delay) as a background task.
 pub fn stage_race(state: &SharedState) {
+    stage_race_with_start(state, None, 0.0);
+}
+
+/// RHRace.stage() timing: (stage_time, start_time, staging_tones,
+/// hide_stage_timer, used_assigned). An assigned start is used only while it
+/// is still ahead — the stage time is clamped to it, no staging tones ring and
+/// the stage timer is hidden; a passed assigned start is not used.
+fn staging_times(
+    now: f64,
+    leadtime: f64,
+    tones: i64,
+    delay_ms: i64,
+    assigned_start: Option<f64>,
+) -> (f64, f64, i64, bool, bool) {
+    if let Some(assigned) = assigned_start {
+        if assigned > now {
+            return ((now + leadtime).min(assigned), assigned, 0, true, true);
+        }
+    }
+    let stage_time = now + tones as f64;
+    let start_time = stage_time + delay_ms as f64 / 1000.0;
+    (stage_time, start_time, tones, delay_ms > 0, false)
+}
+
+/// Epoch milliseconds -> monotonic seconds: the inverse of epoch_millis_at
+/// (RaceContext.ServerState.epoch_millis_to_monotonic).
+fn monotonic_at_epoch_millis(epoch_ms: f64) -> f64 {
+    monotonic() + (epoch_ms - epoch_millis_now()) / 1000.0
+}
+
+/// Stages a race, optionally pinned to an assigned start in monotonic seconds
+/// (RHRace.stage with start_time_epoch_ms / correction_ms).
+fn stage_race_with_start(state: &SharedState, assigned_start: Option<f64>, correction_ms: f64) {
     // read format params first (DB lock only), then lock race
     let format_id = {
         let mut race = state.race.lock().unwrap();
@@ -78,7 +111,8 @@ pub fn stage_race(state: &SharedState) {
             lo
         }
     });
-    let (stage_time, start_time) = {
+    let leadtime = db::get_config_number(state, "GENERAL", "SYNC_LEADTIME_SECS", 0.9);
+    let (stage_time, start_time, tones_eff, hide_stage_timer) = {
         let mut race = state.race.lock().unwrap();
         if race.race_status != RACE_STATUS_READY {
             return;
@@ -86,14 +120,25 @@ pub fn stage_race(state: &SharedState) {
         // Python clears the previous race before it enters STAGING
         race.clear_laps();
         race.race_status = RACE_STATUS_STAGING;
-        // Python: stage_time_monotonic = monotonic() + stage_signal_leadtime,
-        // start_time_monotonic = that + the staging delay. The pages anchor
+        let now = monotonic();
+        let (stage_time, start_time, tones_eff, hide_stage_timer, used_assigned) =
+            staging_times(now, leadtime, tones, delay_ms, assigned_start);
+        if let Some(assigned) = assigned_start {
+            if !used_assigned {
+                // RHRace.stage(): a passed assigned start is not used
+                tracing::warn!(
+                    "Assigned race start not used, as it passed {:.0} ms ago (correction={} ms); using this timer's own staging",
+                    (now - assigned) * 1000.0,
+                    correction_ms
+                );
+            }
+        }
+        // Python: stage_time_monotonic / start_time_monotonic. The pages anchor
         // their timer to these; sending 0 made the clock run from monotonic
         // zero and print an absurd elapsed time.
-        let now = monotonic();
-        race.stage_time_monotonic = now + tones as f64;
-        race.start_time_monotonic = race.stage_time_monotonic + delay_ms as f64 / 1000.0;
-        (race.stage_time_monotonic, race.start_time_monotonic)
+        race.stage_time_monotonic = stage_time;
+        race.start_time_monotonic = start_time;
+        (stage_time, start_time, tones_eff, hide_stage_timer)
     };
 
     let (unlimited_time, race_time_sec) = db::with_db(state, |conn| {
@@ -114,10 +159,10 @@ pub fn stage_race(state: &SharedState) {
         state,
         "stage_ready",
         json!({
-            "hide_stage_timer": delay_ms > 0,
+            "hide_stage_timer": hide_stage_timer,
             "pi_staging_at_s": stage_time,
             "server_staging_epoch_ms": epoch_millis_at(stage_time),
-            "staging_tones": tones,
+            "staging_tones": tones_eff,
             "pi_starts_at_s": start_time,
             "server_start_epoch_ms": epoch_millis_at(start_time),
             "unlimited_time": unlimited_time,
@@ -128,6 +173,15 @@ pub fn stage_race(state: &SharedState) {
             "staging_fixed_tones": tones,
         }),
     );
+    // Python: cluster.emitToSplits('stage_race', {'start_time_epoch_ms': ...},
+    // addTimeCorrFlag=True) — each split secondary gets its own clock correction
+    if let Some(cluster) = state.cluster.get() {
+        cluster.emit_to_splits(
+            "stage_race",
+            json!({ "start_time_epoch_ms": epoch_millis_at(start_time) }),
+            true,
+        );
+    }
     // Python blanks the run page's lap list and leaderboard when staging starts
     {
         let payload = db::with_db(state, |conn| {
@@ -148,15 +202,15 @@ pub fn stage_race(state: &SharedState) {
     state.led_manager.trigger(
         "raceStage",
         &json!({
-            "pi_staging_at_s": monotonic() + tones as f64,
-            "pi_starts_at_s": monotonic() + tones as f64 + delay_ms as f64 / 1000.0,
-            "staging_tones": tones,
+            "pi_staging_at_s": stage_time,
+            "pi_starts_at_s": start_time,
+            "staging_tones": tones_eff,
         }),
     );
 
     let state = state.clone();
     // staging tones ring at 1-second intervals, then a blocking wait to start
-    let start_after_ms = (tones as u64 * 1000) + delay_ms as u64;
+    let start_after_ms = ((start_time - monotonic()).max(0.0) * 1000.0) as u64;
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(start_after_ms)).await;
         let race = state.race.clone();
@@ -200,66 +254,20 @@ pub fn stage_race(state: &SharedState) {
             cluster.emit_event_trigger("raceStart", &json!({}));
         }
     });
-
 }
 
-/// Stages a race commanded by a cluster primary in mirror mode: the
-/// start fires at the primary's start instant, corrected by the
-/// secondary's clock offset (race.stage with secondary_format in
-/// Python).
-pub fn stage_race_external(state: &SharedState, args: &serde_json::Value) {
-    let start_epoch_ms = args
-        .get("start_time_epoch_ms")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
+/// Stages a race commanded by a cluster primary in mirror mode: the primary's
+/// `server_start_epoch_ms` plus this secondary's clock correction, as
+/// server.py on_cluster_event_trigger passes to race.stage().
+pub fn stage_race_external(state: &SharedState, start_epoch_ms: f64, correction_ms: f64) {
     if start_epoch_ms <= 0.0 {
         return; // no start instant known; ignore
     }
-    let correction_ms = args.get("correction_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let target_epoch_ms = start_epoch_ms - correction_ms;
-    let now_epoch_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as f64)
-        .unwrap_or(0.0);
-    // delay until the primary's start instant arrives locally
-    let delay_ms = (target_epoch_ms - now_epoch_ms).max(0.0);
-
-    {
-        let mut race = state.race.lock().unwrap();
-        if race.race_status != RACE_STATUS_READY {
-            return;
-        }
-        race.race_status = RACE_STATUS_STAGING;
-    }
-    emit_race_status(state);
-
-    let state = state.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(delay_ms as u64)).await;
-        let mut race = state.race.lock().unwrap();
-        if race.race_status != RACE_STATUS_STAGING {
-            return;
-        }
-        race.start_time_monotonic = monotonic();
-        race.start_time_epoch_ms = epoch_millis_now();
-        race.start_time_formatted = now_formatted_str();
-        race.race_status = RACE_STATUS_RACING;
-        for laps in &mut race.node_laps {
-            laps.clear();
-        }
-        drop(race);
-        {
-            let mut mock = state.mock.lock().unwrap();
-            for m in mock.iter_mut() {
-                m.history_values.clear();
-                m.history_times.clear();
-            }
-        }
-        emit_race_status(&state);
-        state.led_manager.trigger("raceStart", &json!({}));
-        state.led_manager.trigger_idle(RACE_STATUS_RACING);
-        state.vrx_manager.do_race_start(&json!({}));
-    });
+    // RHRace.stage: the secondary's clock correction is ADDED to the primary's
+    // epoch start (assigned_start_epoch = start_time_epoch_ms + correction_ms)
+    let assigned_epoch_ms = start_epoch_ms + correction_ms;
+    let assigned_start = monotonic_at_epoch_millis(assigned_epoch_ms);
+    stage_race_with_start(state, Some(assigned_start), correction_ms);
 }
 
 /// Simulates a lap crossing on the given node (mock-node debug path).
@@ -930,4 +938,44 @@ pub fn insert_lap(
         crate::socket::emit_plugin_event(state, "lapsInsert", &json!({"node_index": node_index}));
     }
     Some(lap_index)
+}
+
+#[cfg(test)]
+mod staging_tests {
+    use super::staging_times;
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn assigned_start_in_future_clamps_stage_and_drops_tones() {
+        // assigned 2s ahead, leadtime 0.9: stage_time = now + leadtime, start = assigned
+        let (stage, start, tones, hide, used) = staging_times(100.0, 0.9, 3, 2500, Some(102.0));
+        assert!(used);
+        assert!(close(stage, 100.9), "stage {}", stage);
+        assert!(close(start, 102.0), "start {}", start);
+        assert_eq!(tones, 0);
+        assert!(hide);
+        // assigned closer than the lead time: the stage time is clamped to it
+        let (stage, start, _, _, used) = staging_times(100.0, 0.9, 3, 2500, Some(100.5));
+        assert!(used);
+        assert!(close(stage, 100.5), "stage {}", stage);
+        assert!(close(start, 100.5), "start {}", start);
+    }
+
+    #[test]
+    fn passed_assigned_start_falls_back_to_own_staging() {
+        let (stage, start, tones, hide, used) = staging_times(100.0, 0.9, 3, 2500, Some(98.0));
+        assert!(!used);
+        assert!(close(stage, 103.0), "stage {}", stage);
+        assert!(close(start, 105.5), "start {}", start);
+        assert_eq!(tones, 3);
+        assert!(hide);
+        // a normal stage (no assigned start) is unchanged
+        let (_, _, tones, hide, used) = staging_times(100.0, 0.9, 2, 0, None);
+        assert!(!used);
+        assert_eq!(tones, 2);
+        assert!(!hide);
+    }
 }
