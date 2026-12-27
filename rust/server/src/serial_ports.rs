@@ -703,19 +703,27 @@ pub fn get_missing_serial_ports(
     wait_secs: f64,
 ) -> Vec<String> {
     let s32_flag = is_s32_bpill_board(state);
-    let open_ports: Vec<String> = {
+    let (open_ports, lost_ports) = {
         let hw = state.hardware.lock().unwrap();
-        hw.as_ref()
-            .map(|h| h.get_serial_port_names())
-            .unwrap_or_default()
+        match hw.as_ref() {
+            Some(h) => (h.get_serial_port_names(), h.lost_ports.clone()),
+            None => (Vec::new(), std::collections::HashSet::new()),
+        }
     };
-    missing_ports_filter(
+    let missing = missing_ports_filter(
         ports,
         &open_ports,
         s32_flag,
         |port| port_present(port, wait_secs),
         is_onboard_uart_port,
-    )
+    );
+    // ports already warned about as lost count as missing
+    // (check_lost_serial_ports.warned_ports)
+    ports
+        .iter()
+        .filter(|port| lost_ports.contains(*port) || missing.contains(port))
+        .cloned()
+        .collect()
 }
 
 /// set_missing_ports_message: sets or clears the missing-port UI message

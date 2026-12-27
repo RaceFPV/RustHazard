@@ -4787,12 +4787,13 @@ fn register_scanner_handlers(socket: &SocketRef, _state: SharedState) {
     );
 }
 
-/// Ports the timer has open for nodes, as {port: connected} (the firmware
-/// update flow only lists them; no network ports are supported here).
+/// Ports the timer has open for nodes, as {port: connected}
+/// (RHInterface.get_open_serial_ports; the firmware update flow only lists
+/// them; no network ports are supported here).
 fn open_serial_port_map(state: &SharedState) -> std::collections::HashMap<String, bool> {
     let hw = state.hardware.lock().unwrap();
     hw.as_ref()
-        .map(|hw| hw.nodes.iter().map(|n| (n.port.clone(), true)).collect())
+        .map(|hw| hw.get_open_serial_ports())
         .unwrap_or_default()
 }
 
@@ -5216,7 +5217,7 @@ fn register_fwupd_handlers(socket: SocketRef, _state: SharedState) {
                             if crate::serial_ports::norm_key(&node.port) == key {
                                 found = true;
                                 seats.push(idx + 1);
-                                if iface.read_fail_streak.get(idx).copied().unwrap_or(0) >= 10 {
+                                if node.reopen_pending() {
                                     responding = false;
                                 }
                             }

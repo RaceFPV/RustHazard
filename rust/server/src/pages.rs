@@ -143,6 +143,7 @@ pub fn render(template: &str, num_nodes: usize, extra: serde_json::Value) -> Res
         "led_enabled": false,
         "led_events_enabled": false,
         "vrx_enabled": false,
+        // RHUI.get_ui_server_messages_str(): the server-messages banner
         "server_messages": PAGE_STATE
             .get()
             .map(|s| s.ui_server_messages_str())

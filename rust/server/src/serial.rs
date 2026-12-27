@@ -283,8 +283,13 @@ pub struct SerialNode {
     /// True while the band scanner has the node reserved (scan_hold)
     pub scan_hold: std::sync::atomic::AtomicBool,
     /// incremented each time the port is reopened (serial_node.rh_reopen_count):
-    /// the band scanner re-checks the module's scanner modes after a reopen
-    reopen_count: std::sync::atomic::AtomicU32,
+    /// the band scanner re-checks the module's scanner modes after a reopen;
+    /// shared by all seats on the port (the serial object is shared)
+    reopen_count: Arc<std::sync::atomic::AtomicU32>,
+    /// serial_node.rh_reopen_pending: the port failed an I/O read and is
+    /// waiting to be reopened (RHInterface._port_lost); shared by all seats
+    /// on the port
+    reopen_pending: Arc<std::sync::atomic::AtomicBool>,
     /// monotonic time before which the port is not used (after a node restart
     /// or reopen, serial_node.rh_ready_time)
     ready_time: Arc<Mutex<f64>>,
@@ -313,9 +318,8 @@ impl Clone for SerialNode {
             scan_hold: std::sync::atomic::AtomicBool::new(
                 self.scan_hold.load(std::sync::atomic::Ordering::Relaxed),
             ),
-            reopen_count: std::sync::atomic::AtomicU32::new(
-                self.reopen_count.load(std::sync::atomic::Ordering::Relaxed),
-            ),
+            reopen_count: self.reopen_count.clone(),
+            reopen_pending: self.reopen_pending.clone(),
             ready_time: self.ready_time.clone(),
         }
     }
@@ -484,6 +488,18 @@ impl SerialNode {
     /// Number of times this node's serial port has been reopened.
     pub fn reopen_count(&self) -> u32 {
         self.reopen_count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// serial_node.rh_reopen_pending / RHInterface._port_lost: True when the
+    /// node's serial port was lost (I/O error) and is waiting to be reopened.
+    pub fn reopen_pending(&self) -> bool {
+        self.reopen_pending.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Marks the port as lost or reopened; shared by all seats on the port.
+    pub fn set_reopen_pending(&self, pending: bool) {
+        self.reopen_pending
+            .store(pending, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// True while the band scanner has the node reserved for its own use.
@@ -690,6 +706,8 @@ impl SerialNode {
             Ok(sp) => {
                 let mut guard = self.serial.lock().unwrap();
                 *guard = Some(sp);
+                self.reopen_pending
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
                 self.reopen_count
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 true
@@ -821,7 +839,8 @@ pub fn discover_nodes(
                     serial: Arc::new(Mutex::new(Some(sp))),
                     loop_time: std::sync::atomic::AtomicU32::new(0),
                     scan_hold: std::sync::atomic::AtomicBool::new(false),
-                    reopen_count: std::sync::atomic::AtomicU32::new(0),
+                    reopen_count: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                    reopen_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     ready_time: Arc::new(Mutex::new(0.0)),
                 };
                 if let Some(ser) = node.serial.lock().unwrap().as_mut() {
@@ -1024,6 +1043,40 @@ pub fn set_frequency_verified(link: &dyn NodeLink, frequency: u16) -> bool {
         }
     }
     success
+}
+
+#[cfg(test)]
+impl SerialNode {
+    /// A node without a serial port, for the hardware unit tests.
+    pub fn test_node(port: &str, api_level: u16) -> SerialNode {
+        SerialNode {
+            port: port.to_string(),
+            node_index: 0,
+            multi_node_index: -1,
+            curnode_holder: None,
+            api_level,
+            feat_flags: 0,
+            firmware_version: String::new(),
+            firmware_proctype: String::new(),
+            firmware_timestamp: String::new(),
+            frequency: 0,
+            enter_at_level: 0,
+            exit_at_level: 0,
+            baud: 115200,
+            serial: Arc::new(Mutex::new(None)),
+            loop_time: std::sync::atomic::AtomicU32::new(0),
+            scan_hold: std::sync::atomic::AtomicBool::new(false),
+            reopen_count: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            reopen_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ready_time: Arc::new(Mutex::new(0.0)),
+        }
+    }
+
+    /// Simulates a successful port reopen (test helper).
+    pub fn set_test_reopen_count(&self, count: u32) {
+        self.reopen_count
+            .store(count, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]

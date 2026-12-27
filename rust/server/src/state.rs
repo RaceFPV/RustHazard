@@ -210,6 +210,49 @@ impl MockNodeState {
     }
 }
 
+/// One server UI message (RHUI.set_ui_message item): shown in the
+/// server-messages banner on the settings page.
+#[derive(Debug, Clone)]
+pub struct UiMessage {
+    pub message: String,
+    pub header: Option<String>,
+    pub subclass: Option<String>,
+}
+
+/// RHUI.get_ui_server_messages_str: the messages formatted as the HTML list
+/// the pages insert into #server_messages (and receive via the
+/// 'update_server_messages' event).
+pub fn format_ui_server_messages(messages: &[(String, UiMessage)]) -> String {
+    let mut formatted = String::new();
+    for (key, item) in messages {
+        let mut class = key.clone();
+        if let Some(subclass) = &item.subclass {
+            if !subclass.is_empty() {
+                class.push_str(&format!(" {}-{}", key, subclass));
+            }
+        }
+        if let Some(header) = &item.header {
+            if !header.is_empty() {
+                class.push_str(&format!(" {}", header.to_lowercase()));
+            }
+        }
+        let mut message = format!("<li class=\"{}\">", class);
+        if let Some(header) = &item.header {
+            if !header.is_empty() {
+                message.push_str(&format!("<strong>{}:</strong> ", header));
+            }
+        }
+        message.push_str(&item.message);
+        message.push_str("</li>");
+        formatted.push_str(&message);
+    }
+    if formatted.is_empty() {
+        formatted
+    } else {
+        format!("<ul>{}</ul>", formatted)
+    }
+}
+
 /// Monotonic clock in seconds (comparable to Python's time.monotonic()).
 pub fn monotonic() -> f64 {
     use std::time::Instant;
@@ -316,15 +359,6 @@ pub struct ServerInfo {
     pub server_api: i64,
     pub node_api_best: i64,
     pub json_api: i64,
-}
-
-/// One server UI message (RHUI.set_ui_message): shown in the settings-page
-/// server-message banner and pushed with `update_server_messages`.
-#[derive(Clone, Debug, Default)]
-pub struct UiMessage {
-    pub message: String,
-    pub header: Option<String>,
-    pub subclass: Option<String>,
 }
 
 /// Per-seat frequency scan (Python Node.set_scan_interval + the sweep in
@@ -443,7 +477,9 @@ impl AppState {
         crate::phase3::translate(&crate::phase3::languages(), &lang, text)
     }
 
-    /// Sets a server UI message (RHUI.set_ui_message).
+    /// RHUI.set_ui_message: stores a message for the server-message banner.
+    /// The header is translated with the current language, as Python's
+    /// language.__(header) does.
     pub fn set_ui_message(
         &self,
         mainclass: &str,
@@ -451,9 +487,10 @@ impl AppState {
         header: Option<&str>,
         subclass: Option<&str>,
     ) {
+        let header = header.map(|h| self.translate(h));
         let item = UiMessage {
             message: message.to_string(),
-            header: header.map(|h| h.to_string()),
+            header,
             subclass: subclass.map(|s| s.to_string()),
         };
         let mut messages = self.ui_messages.lock().unwrap();
@@ -464,6 +501,15 @@ impl AppState {
         }
     }
 
+    /// RHUI.clear_ui_message.
+    pub fn clear_ui_message(&self, mainclass: &str) {
+        self.ui_messages
+            .lock()
+            .unwrap()
+            .retain(|(k, _)| k != mainclass);
+    }
+
+    /// RHUI.is_ui_message_set.
     pub fn is_ui_message_set(&self, mainclass: &str) -> bool {
         self.ui_messages
             .lock()
@@ -472,38 +518,10 @@ impl AppState {
             .any(|(k, _)| k == mainclass)
     }
 
-    pub fn clear_ui_message(&self, mainclass: &str) {
-        self.ui_messages
-            .lock()
-            .unwrap()
-            .retain(|(k, _)| k != mainclass);
-    }
-
-    /// RHUI.get_ui_server_messages_str: the server-message banner HTML.
+    /// RHUI.get_ui_server_messages_str.
     pub fn ui_server_messages_str(&self) -> String {
         let messages = self.ui_messages.lock().unwrap();
-        let mut out = String::new();
-        for (key, item) in messages.iter() {
-            let mut class = key.to_string();
-            if let Some(sub) = item.subclass.as_deref().filter(|s| !s.is_empty()) {
-                class.push_str(&format!(" {}-{}", key, sub));
-            }
-            if let Some(header) = item.header.as_deref().filter(|h| !h.is_empty()) {
-                class.push_str(&format!(" {}", header.to_lowercase()));
-            }
-            let mut msg = format!("<li class=\"{}\">", class);
-            if let Some(header) = item.header.as_deref().filter(|h| !h.is_empty()) {
-                msg.push_str(&format!("<strong>{}:</strong> ", header));
-            }
-            msg.push_str(&item.message);
-            msg.push_str("</li>");
-            out.push_str(&msg);
-        }
-        if out.is_empty() {
-            out
-        } else {
-            format!("<ul>{}</ul>", out)
-        }
+        format_ui_server_messages(&messages)
     }
 }
 
@@ -511,3 +529,42 @@ pub type SharedState = Arc<AppState>;
 
 /// The release version string reported to clients and cluster peers.
 pub const RELEASE_VERSION: &str = "4.6.0-beta.2-rust";
+
+#[cfg(test)]
+mod ui_message_tests {
+    use super::*;
+
+    #[test]
+    fn ui_server_message_html_matches_python() {
+        // RHUI.get_ui_server_messages_str: class="<key> <key>-<subclass>
+        // <header lower>" and "<strong>Header:</strong> message" in a <ul>
+        let messages = vec![(
+            "node-port".to_string(),
+            UiMessage {
+                message: "Port COM5 cannot be accessed and may need to be reconnected"
+                    .to_string(),
+                header: Some("Warning".to_string()),
+                subclass: Some("missing".to_string()),
+            },
+        )];
+        assert_eq!(
+            format_ui_server_messages(&messages),
+            "<ul><li class=\"node-port node-port-missing warning\"><strong>Warning:</strong> \
+             Port COM5 cannot be accessed and may need to be reconnected</li></ul>"
+        );
+        assert_eq!(format_ui_server_messages(&[]), "");
+        // no subclass, no header
+        let plain = vec![(
+            "node".to_string(),
+            UiMessage {
+                message: "No receiver nodes found".to_string(),
+                header: None,
+                subclass: None,
+            },
+        )];
+        assert_eq!(
+            format_ui_server_messages(&plain),
+            "<ul><li class=\"node\">No receiver nodes found</li></ul>"
+        );
+    }
+}
