@@ -231,6 +231,13 @@ impl SocketClient {
         lock.lock().unwrap().clear();
     }
 
+    /// True when an event with this name has been collected and not drained
+    /// (non-blocking). Lets tests assert that a broadcast was NOT sent.
+    pub fn has_event(&self, event: &str) -> bool {
+        let (lock, _) = &*self.shared;
+        lock.lock().unwrap().iter().any(|(e, _)| e == event)
+    }
+
     /// Waits for the next broadcast with the given event name
     /// (wait_for in Python).  Returns its payload.
     pub fn wait_for(&self, event: &str, timeout: Duration) -> Value {

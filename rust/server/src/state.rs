@@ -339,6 +339,10 @@ pub struct AppState {
     pub race: Arc<Mutex<RaceState>>,
     /// Number of seats; grows when nodes hot-plug at runtime
     pub num_nodes: std::sync::atomic::AtomicUsize,
+    /// Minimum mock-node count set at startup (RaceContext.get_num_mock_nodes'
+    /// serverstate.mock_nodes): the mock interface has at least 8 seats when
+    /// no hardware is present.
+    pub mock_nodes_min: usize,
     /// SocketIo handle; set once after the layer is built with state
     pub io: std::sync::OnceLock<SocketIo>,
     pub info: ServerInfo,

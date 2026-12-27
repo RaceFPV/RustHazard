@@ -30,6 +30,22 @@ pub fn broadcast(state: &SharedState, event: &'static str, payload: Value) {
     emit_to_all(state.io.get().expect("io initialized"), event, payload);
 }
 
+/// Emits 'refresh_page' to every client except the one with the given session
+/// id (RHUI.emit_refresh_page(skip_sid=...) in Python).
+pub fn emit_refresh_page(state: &SharedState, skip_sid: Option<socketioxide::socket::Sid>) {
+    let Some(io) = state.io.get() else {
+        return;
+    };
+    // Sockets do not join their own sid room in socketioxide 0.16, so
+    // Namespace::except(sid) would not exclude the sender; emit per socket.
+    for socket in io.sockets() {
+        if Some(socket.id) == skip_sid {
+            continue;
+        }
+        let _ = socket.emit("refresh_page", &Value::Null);
+    }
+}
+
 /// Broadcasts an internal event to the plugin bridge (the socket.io
 /// counterpart of Python's internal Events.trigger — internal events
 /// like raceStart are not otherwise visible to socket clients).
@@ -3278,6 +3294,30 @@ fn register_export_import_handlers(socket: SocketRef, _state: SharedState) {
             data.get("key").and_then(|v| v.as_str()),
             data.get("value"),
         ) {
+            // Python on_set_config: a mock-node count change is rejected before
+            // anything is saved when a race is in progress or not yet saved
+            // (set_config MOCK_NODES).
+            let mock_nodes_flag = section == "GENERAL" && key == "MOCK_NODES";
+            if mock_nodes_flag {
+                let new_count = crate::mock::parse_int_value(value)
+                    .map(|v| crate::mock::get_num_mock_nodes(&state, Some(v)));
+                if let Some(new_count) = new_count {
+                    let racing = state.race.lock().unwrap().race_status != RACE_STATUS_READY;
+                    if racing && new_count != crate::mock::mock_node_count(&state) {
+                        tracing::info!(
+                            "Mock nodes change rejected because a race is in progress or not yet saved"
+                        );
+                        let _ = sock.emit(
+                            "priority_message",
+                            &json!({
+                                "message": "Mock nodes cannot be added or removed while a race is running or not yet saved. Save or discard the race first, then try again.",
+                                "interrupt": false,
+                            }),
+                        );
+                        return;
+                    }
+                }
+            }
             // the RACE_START_DELAY_EXTRA_SECS value lives in config.json on Python;
             // the Rust build keeps GENERAL items in an in-memory map for now
             state.config_items.lock().unwrap().insert(
@@ -3322,10 +3362,28 @@ fn register_export_import_handlers(socket: SocketRef, _state: SharedState) {
                     }
                 }
             }
+            if mock_nodes_flag {
+                // server.py apply_mock_nodes_change(request.sid)
+                let num_mocks = crate::mock::apply_mock_nodes_change(&state, Some(sock.id));
+                if num_mocks as i64 != crate::mock::configured_mock_nodes(&state) {
+                    let _ = sock.emit(
+                        "priority_message",
+                        &json!({
+                            "message": format!(
+                                "The number of mock nodes is {}, the minimum set when the server was started.",
+                                num_mocks
+                            ),
+                            "interrupt": false,
+                        }),
+                    );
+                }
+            }
             tracing::info!("config set: {}.{} = {}", section, key, value);
             // Python asks for a restart when a startup-only item changed.
+            // (MOCK_NODES is applied live, matching Config.py's removal from
+            // RESTART_ITEMS.)
             const RESTART_ITEMS: &[&str] = &[
-                "HTTP_PORT", "SERIAL_PORTS", "MOCK_NODES", "CORS_ALLOWED_HOSTS",
+                "HTTP_PORT", "SERIAL_PORTS", "CORS_ALLOWED_HOSTS",
                 "ADMIN_SOCKET_AUTH", "DEBUG",
             ];
             if section == "GENERAL" && RESTART_ITEMS.contains(&key) {
@@ -3416,7 +3474,7 @@ fn register_export_import_handlers(socket: SocketRef, _state: SharedState) {
     });
 }
 
-fn heat_node_pilots(conn: &rusqlite::Connection, heat_id: i64, num_nodes: usize) -> Vec<Option<i64>> {
+pub(crate) fn heat_node_pilots(conn: &rusqlite::Connection, heat_id: i64, num_nodes: usize) -> Vec<Option<i64>> {
     let mut pilots = vec![None; num_nodes];
     let mut stmt = conn
         .prepare("SELECT node_index, pilot_id FROM heat_node WHERE heat_id = ?1")
@@ -3503,7 +3561,7 @@ fn build_current_leaderboard(state: &SharedState) -> Value {
             if freq == 0 {
                 continue;
             }
-            let pilot_id = node_pilots[node_index];
+            let pilot_id = node_pilots.get(node_index).copied().flatten();
             let (callsign, team) = match pilot_id {
                 Some(pid) => {
                     let row: Option<(String, String)> = conn
@@ -3523,11 +3581,15 @@ fn build_current_leaderboard(state: &SharedState) -> Value {
                     _ => (format!("{}", freq), None),
                 },
             };
-            let crossings: Vec<(f64, f64)> = laps[node_index]
-                .iter()
-                .filter(|l| !l.deleted)
-                .map(|l| (l.lap_time, l.lap_time_stamp))
-                .collect();
+            let crossings: Vec<(f64, f64)> = laps
+                .get(node_index)
+                .map(|laps| {
+                    laps.iter()
+                        .filter(|l| !l.deleted)
+                        .map(|l| (l.lap_time, l.lap_time_stamp))
+                        .collect()
+                })
+                .unwrap_or_default();
             pilots_in.push(crate::results::PilotLaps {
                 pilot_id,
                 callsign,
@@ -4016,7 +4078,37 @@ pub fn build_node_tuning_payload(state: &SharedState) -> Value {
 /// Sets the current profile and applies its frequencies and levels
 /// (on_set_profile in Python server.py).
 fn handle_set_profile(state: &SharedState, profile_val: i64) -> bool {
-    let applied = db::with_db(state, |conn| {
+    if !apply_profile_for_nodes(state, profile_val) {
+        return false;
+    }
+
+    // apply enter/exit levels per seat to hardware and rebroadcast state
+    let count = state.node_count();
+    for seat in 0..count {
+        let (e, x) = crate::autoadjust::node_levels(state, seat);
+        if let Some(hw) = state.hardware.lock().unwrap().as_mut() {
+            hw.set_enter_at_level(seat, e);
+            hw.set_exit_at_level(seat, x);
+        }
+    }
+    broadcast(state, "node_tuning", build_node_tuning_payload(state));
+    let levels = db::with_db(state, payloads::build_enter_exit_levels);
+    broadcast(state, "enter_and_exit_at_levels", levels);
+    let freq_payload = db::with_db(state, payloads::build_frequency_data);
+    broadcast(state, "frequency_data", freq_payload);
+    state.imdtabler_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(cluster) = state.cluster.get() {
+        cluster.resend_frequencies();
+    }
+    true
+}
+
+/// Extends the profile's frequency/enter/exit arrays to the current node
+/// count and applies its frequencies to the hardware (the body of
+/// on_set_profile in server.py; its emit_vals/level reporting is handled by
+/// the caller).
+pub(crate) fn apply_profile_for_nodes(state: &SharedState, profile_val: i64) -> bool {
+    db::with_db(state, |conn| {
         let row: Option<String> = conn
             .query_row("SELECT name FROM profiles WHERE id = ?1", [profile_val], |r| r.get(0))
             .ok();
@@ -4083,29 +4175,7 @@ fn handle_set_profile(state: &SharedState, profile_val: i64) -> bool {
             }
         }
         true
-    });
-    if !applied {
-        return false;
-    }
-    // apply enter/exit levels per seat to hardware and rebroadcast state
-    let count = state.node_count();
-    for seat in 0..count {
-        let (e, x) = crate::autoadjust::node_levels(state, seat);
-        if let Some(hw) = state.hardware.lock().unwrap().as_mut() {
-            hw.set_enter_at_level(seat, e);
-            hw.set_exit_at_level(seat, x);
-        }
-    }
-    broadcast(state, "node_tuning", build_node_tuning_payload(state));
-    let levels = db::with_db(state, payloads::build_enter_exit_levels);
-    broadcast(state, "enter_and_exit_at_levels", levels);
-    let freq_payload = db::with_db(state, payloads::build_frequency_data);
-    broadcast(state, "frequency_data", freq_payload);
-    state.imdtabler_flag.store(true, std::sync::atomic::Ordering::Relaxed);
-    if let Some(cluster) = state.cluster.get() {
-        cluster.resend_frequencies();
-    }
-    true
+    })
 }
 
 /// Band Scanner page socket events (server.py on_band_scan_*). The page joins
