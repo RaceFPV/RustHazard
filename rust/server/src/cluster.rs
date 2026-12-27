@@ -1218,6 +1218,16 @@ impl ClusterNodeSet {
         !self.secondaries.is_empty()
     }
 
+    /// Connected split-mode secondaries (Python Results.get_gap_info:
+    /// `sum(1 for s in cluster.secondaries if s.isSplitMode and
+    /// s.lastContactTime > 0)`).
+    pub fn split_count(&self) -> i64 {
+        self.secondaries
+            .iter()
+            .filter(|s| s.is_split_mode() && s.last_contact_time() > 0.0)
+            .count() as i64
+    }
+
     pub fn has_rec_events_secondaries(&self) -> bool {
         self.secondaries.iter().any(|s| s.rec_events())
     }
