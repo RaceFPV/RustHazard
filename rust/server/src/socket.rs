@@ -1042,12 +1042,30 @@ fn register_crud_handlers(socket: SocketRef, _state: SharedState) {
             if !socket_authed(&sock, &state) { return; }
         let data = data.0;
         let Some(heat_id) = data.get("heat").and_then(|v| v.as_i64()) else { return };
+        let mut auto_frequency_disabled = false;
         db::with_db(&state, |conn| {
             if let Some(v) = data.get("name").and_then(|v| v.as_str()) {
                 let _ = conn.execute("UPDATE heat SET note = ?1 WHERE id = ?2", rusqlite::params![v, heat_id]);
             }
             if let Some(v) = data.get("class").and_then(|v| v.as_i64()) {
                 let _ = conn.execute("UPDATE heat SET class_id = ?1 WHERE id = ?2", rusqlite::params![v, heat_id]);
+            }
+            if let Some(v) = data.get("auto_frequency") {
+                // RHData.alter_heat: set auto_frequency; when switched off,
+                // resolve unset node assignments (RHData.resolve_slot_unset_nodes)
+                let auto_frequency = match v {
+                    Value::Bool(b) => *b,
+                    Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+                    Value::String(s) => s == "true" || s == "1",
+                    _ => false,
+                };
+                let _ = conn.execute(
+                    "UPDATE heat SET auto_frequency = ?1 WHERE id = ?2",
+                    rusqlite::params![auto_frequency, heat_id],
+                );
+                if !auto_frequency {
+                    auto_frequency_disabled = true;
+                }
             }
             if let Some(slot_id) = data.get("slot_id").and_then(|v| v.as_i64()) {
                 if let Some(v) = data.get("method").and_then(|v| v.as_i64()) {
@@ -1083,6 +1101,9 @@ fn register_crud_handlers(socket: SocketRef, _state: SharedState) {
                 }
             }
         });
+        if auto_frequency_disabled {
+            crate::phase3::resolve_slot_unset_nodes(&state, heat_id);
+        }
         // Python: emit_heat_expanded — the format page redraws one heat
         {
             let expanded = db::with_db(&state, |conn| payloads::build_heat_data(conn, &state.race.lock().unwrap()));
@@ -2055,23 +2076,17 @@ fn register_race_handlers(socket: SocketRef, _state: SharedState) {
                 }
             }
         }
-        let calc_result = crate::phase3::calc_heat_pilots(&state, heat_id);
-        let auto_frequency = db::with_db(&state, |conn| {
-            conn.query_row("SELECT auto_frequency FROM heat WHERE id = ?1", [heat_id], |r| r.get::<_, bool>(0))
-                .unwrap_or(false)
-        });
-        // characterized: heat_plan_result is only emitted when there is
-        // dynamic pilot data (has_calc_pilots) or auto-frequency is on;
-        // a simple confirmed/static heat returns silently ('safe')
-        let emit_plan = calc_result.calc_success == Some(true)
-            && (calc_result.has_calc_pilots || auto_frequency);
-        if emit_plan {
-            if calc_result.calc_success == Some(true) {
-                crate::phase3::resolve_slot_unset_nodes(&state, heat_id);
-            }
+        // Python receives the JS object's keys in numeric ascending order
+        preassignments.sort_by_key(|(slot, _)| *slot);
+        // heat_automation.py: calc_heat runs calc_heat_pilots, then auto-frequency
+        // when the heat has it enabled, and emits heat_plan_result when the plan
+        // is not safe to apply silently ('safe' / 'unsafe' / 'no-heat').
+        let calc = crate::phase3::calc_heat(&state, heat_id, &preassignments);
+        if calc.outcome == crate::phase3::CalcHeatOutcome::Unsafe {
+            let preassigned_slots: Vec<i64> =
+                calc.preassigned.iter().map(|(slot, _)| *slot).collect();
             let payload = crate::phase3::build_heat_plan_result(
-                &state, heat_id, &calc_result,
-                &preassignments.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+                &state, heat_id, &calc.calc_result, &preassigned_slots,
             );
             broadcast(&state, "heat_plan_result", payload);
         }
