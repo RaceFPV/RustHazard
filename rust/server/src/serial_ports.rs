@@ -30,6 +30,10 @@ pub fn norm_key(path: &str) -> String {
     if path.is_empty() {
         return String::new();
     }
+    if crate::url_port::is_url_port(path) {
+        // network port: compared as given (not a file path)
+        return path.to_lowercase();
+    }
     if cfg!(windows) {
         let mut p = path.to_uppercase();
         if let Some(rest) = p.strip_prefix("\\\\.\\") {
@@ -213,8 +217,13 @@ fn port_present_now(port: &str) -> bool {
 }
 
 /// Returns True if the given serial port currently exists (without opening it);
-/// a missing port is checked again for up to 'wait_secs'.
+/// a missing port is checked again for up to 'wait_secs'.  A network port
+/// ("socket://host:port"; not to be called while it is open) exists while a
+/// node answers there.
 pub fn port_present(port: &str, wait_secs: f64) -> bool {
+    if crate::url_port::is_url_port(port) {
+        return crate::url_port::url_port_answers(port);
+    }
     let deadline = Instant::now() + Duration::from_secs_f64(wait_secs.max(0.0));
     loop {
         if port_present_now(port) {
@@ -230,6 +239,9 @@ pub fn port_present(port: &str, wait_secs: f64) -> bool {
 /// Returns True if the given serial port is the native USB port of an
 /// Espressif chip (such as an ESP32-C5), without opening it.
 pub fn is_espressif_usb_port(port: &str, wait_secs: f64) -> bool {
+    if crate::url_port::is_url_port(port) {
+        return false;
+    }
     let deadline = Instant::now() + Duration::from_secs_f64(wait_secs.max(0.0));
     loop {
         let Some(port_infos) = comports() else {
@@ -403,9 +415,9 @@ fn collect_posix_aliases() -> HashMap<String, Vec<String>> {
 
 /// list_serial_ports: a dict describing the serial ports available to this
 /// process: pyserial (bool), ports (list), configured_missing (list).
-/// 'open_ports' is {port: connected} for the ports in use (network ports
-/// are not supported here and are ignored).
-pub fn list_serial_ports(configured_ports: &[String], _open_ports: &HashMap<String, bool>) -> Value {
+/// 'open_ports' is {port: connected} for the ports in use; network ports
+/// among them are not probed.
+pub fn list_serial_ports(configured_ports: &[String], open_ports: &HashMap<String, bool>) -> Value {
     let configured: Vec<String> = configured_ports
         .iter()
         .map(|p| p.trim().to_string())
@@ -414,6 +426,10 @@ pub fn list_serial_ports(configured_ports: &[String], _open_ports: &HashMap<Stri
     let configured_keys: HashMap<String, String> = configured
         .iter()
         .map(|p| (norm_key(p), p.clone()))
+        .collect();
+    let open_keys: HashMap<String, bool> = open_ports
+        .iter()
+        .map(|(p, connected)| (norm_key(p), *connected))
         .collect();
 
     let port_infos_opt = comports_with_recheck();
@@ -512,6 +528,33 @@ pub fn list_serial_ports(configured_ports: &[String], _open_ports: &HashMap<Stri
             .unwrap_or("")
             .cmp(b["device"].as_str().unwrap_or(""))
     });
+
+    // configured network ports, listed after the local ones (missing while no
+    // node answers)
+    for cfg in &configured {
+        let cfg_key = norm_key(cfg);
+        if crate::url_port::is_url_port(cfg) && !seen.contains(&cfg_key) {
+            seen.insert(cfg_key.clone());
+            let present = match open_keys.get(&cfg_key) {
+                Some(connected) => *connected,
+                None => crate::url_port::url_port_answers(cfg),
+            };
+            ports.push(json!({
+                "device": cfg,
+                "aliases": [],
+                "description": if present { "Network node" } else { "Network node (not responding)" },
+                "hwid": Value::Null,
+                "manufacturer": Value::Null,
+                "product": Value::Null,
+                "serial_number": Value::Null,
+                "vid": Value::Null,
+                "pid": Value::Null,
+                "location": Value::Null,
+                "recommended": cfg,
+                "configured": cfg,
+            }));
+        }
+    }
 
     let configured_missing: Vec<String> = configured_keys
         .iter()
@@ -1141,6 +1184,66 @@ mod tests {
     #[test]
     fn espressif_usb_port_is_false_for_a_missing_port() {
         assert!(!is_espressif_usb_port("/dev/rh-no-such-port", 0.0));
+    }
+
+    fn free_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn url_port_key_is_compared_lowercased() {
+        assert_eq!(
+            norm_key(" Socket://Gate1.local:2217 "),
+            "socket://gate1.local:2217"
+        );
+    }
+
+    #[test]
+    fn network_ports_are_listed_and_probed() {
+        use crate::url_port::fake_node::FakeNode;
+        let fake = FakeNode::start(1);
+        let url = format!("socket://127.0.0.1:{}", fake.port());
+        assert!(!is_espressif_usb_port(&url, 0.0));
+        assert!(port_present(&url, 0.0));
+        let out = list_serial_ports(&[url.clone()], &HashMap::new());
+        assert_eq!(out["configured_missing"], json!([]));
+        let entry = out["ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["device"] == json!(url))
+            .unwrap_or_else(|| panic!("network port not listed: {}", out));
+        assert_eq!(entry["description"], "Network node");
+        assert_eq!(entry["recommended"], json!(url));
+        assert_eq!(entry["configured"], json!(url));
+        assert!(entry["aliases"].as_array().unwrap().is_empty());
+
+        // an open network port is not probed (open_ports decides)
+        let dead_url = format!("socket://127.0.0.1:{}", free_port());
+        let open: HashMap<String, bool> =
+            [(dead_url.clone(), false)].into_iter().collect();
+        let out = list_serial_ports(&[url.clone(), dead_url.clone()], &open);
+        let entry = out["ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["device"] == json!(dead_url))
+            .unwrap();
+        assert_eq!(entry["description"], "Network node (not responding)");
+
+        // not answering: a node that is gone is listed as not responding
+        let url_dead = format!("socket://127.0.0.1:{}", free_port());
+        assert!(!port_present(&url_dead, 0.0));
+        let out = list_serial_ports(&[url_dead.clone()], &HashMap::new());
+        assert_eq!(out["configured_missing"], json!([]));
+        let entry = out["ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["device"] == json!(url_dead))
+            .unwrap();
+        assert_eq!(entry["description"], "Network node (not responding)");
     }
 }
 

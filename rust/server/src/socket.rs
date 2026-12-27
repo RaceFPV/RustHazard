@@ -4801,6 +4801,14 @@ fn open_serial_port_map(state: &SharedState) -> std::collections::HashMap<String
 /// (ESP32 or S32_BPill) is validated there (server.py on_select_fwupd_port).
 /// Returns (ok, type, message) as the handler's reply.
 fn select_fwupd_port_impl(state: &SharedState, port: &str) -> Value {
+    // server.py on_select_fwupd_port: flashing of network nodes is not supported
+    if crate::url_port::is_url_port(port) {
+        tracing::info!(
+            "Network node port '{}' not selected for node firmware update (not supported)",
+            port
+        );
+        return json!({"ok": false, "message": "Flashing of network nodes is not supported."});
+    }
     let port_key = crate::serial_ports::norm_key(port);
     // port already open for nodes: use the node there
     {
@@ -5208,6 +5216,30 @@ fn register_fwupd_handlers(socket: SocketRef, _state: SharedState) {
             let mut result = serde_json::Map::new();
             {
                 let hw = state.hardware.lock().unwrap();
+                // RHInterface.get_serial_port_status with port_present_fn: an
+                // open network port is not probed (a bridge may allow only one
+                // connection); a closed or lost connection is noticed without
+                // I/O (open_port_alive) and the port is reopened
+                if let Some(iface) = hw.as_ref() {
+                    for port in &configured {
+                        if !crate::url_port::is_url_port(port) {
+                            continue;
+                        }
+                        let key = crate::serial_ports::norm_key(port);
+                        let Some(node) = iface
+                            .nodes
+                            .iter()
+                            .find(|n| crate::serial_ports::norm_key(&n.port) == key)
+                        else {
+                            continue;
+                        };
+                        if node.reopen_pending() {
+                            node.port_available(); // reopens the port
+                        } else if !node.open_port_alive() {
+                            node.handle_port_error("connection closed");
+                        }
+                    }
+                }
                 for port in configured {
                     let key = crate::serial_ports::norm_key(&port);
                     let mut seats: Vec<usize> = Vec::new();
@@ -5218,7 +5250,9 @@ fn register_fwupd_handlers(socket: SocketRef, _state: SharedState) {
                             if crate::serial_ports::norm_key(&node.port) == key {
                                 found = true;
                                 seats.push(idx + 1);
-                                if node.reopen_pending() {
+                                if node.reopen_pending()
+                                    || iface.read_fail_streak.get(idx).copied().unwrap_or(0) >= 10
+                                {
                                     responding = false;
                                 }
                             }

@@ -29,6 +29,10 @@ sha2 = "0.10"
 # TrueType rasteriser for the LED character panel effects
 # (the same RotorHazardPanel8/16.ttf files Pillow loads in Python)
 fontdue = "0.9"
+# network serial ports ("socket://host:port"): socket tuning (keepalive,
+# TCP_NODELAY) and socket option queries
+socket2 = { version = "0.6", features = ["all"] }
+libc = "0.2"
 # the embedded Python runtime payload is a .tar.gz (pure-Rust backends, so
 # the aarch64 cross-build needs no C toolchain for them)
 flate2 = "1"

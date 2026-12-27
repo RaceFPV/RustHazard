@@ -3,10 +3,12 @@
 //! payload, checksum) over a serial port.
 
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
+
+use crate::url_port::{self, ProbePort};
 
 // -- RH node command codes (RHInterface.py) --
 // Some commands are not exercised by the server yet but are kept as
@@ -44,52 +46,20 @@ pub const TEXT_REPLY_MAX_BYTES: usize = 8192;
 /// serial_node.BOOTLOADER_CHILL_TIME: delay for USB to switch from bootloader
 /// to serial mode
 pub const BOOTLOADER_CHILL_TIME: f64 = 2.0;
-
-//
-// Probing of a port added at runtime: the blocking calls are done on a worker
-// thread and are limited in time, so that a device that is not a node (or is
-// in a bad state) can't stall the server (serial_node.py PROBE_* / ProbeSerial).
-//
-/// serial_node.PROBE_TIME_LIMIT_SECS: limit for finding a node on a port
-pub const PROBE_TIME_LIMIT_SECS: f64 = 30.0;
-/// serial_node.PROBE_OPEN_LIMIT_SECS: limit for opening the port (slow if Bluetooth)
-pub const PROBE_OPEN_LIMIT_SECS: f64 = 20.0;
-/// serial_node.PROBE_IO_LIMIT_SECS: limit for closing the port, or for one transfer
-pub const PROBE_IO_LIMIT_SECS: f64 = 5.0;
-/// serial_node.PROBE_MIN_LIMIT_SECS: a call is given at least this time
-pub const PROBE_MIN_LIMIT_SECS: f64 = 1.0;
-/// serial_node.PROBE_THREAD_IO: reads and writes block the server only on Windows
-pub const PROBE_THREAD_IO: bool = cfg!(windows);
-
-/// The probe time limits (serial_node.PROBE_* module constants).  The Python
-/// tests patch those constants; here the values can be overridden through the
-/// RH_PROBE_* environment variables for the integration tests.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ProbeLimits {
-    pub time_limit_secs: f64,
-    pub open_limit_secs: f64,
-    pub io_limit_secs: f64,
-    pub min_limit_secs: f64,
-}
-
-fn probe_limit_env(name: &str, default: f64) -> f64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(default)
-}
-
-impl Default for ProbeLimits {
-    fn default() -> Self {
-        ProbeLimits {
-            time_limit_secs: probe_limit_env("RH_PROBE_TIME_LIMIT_SECS", PROBE_TIME_LIMIT_SECS),
-            open_limit_secs: probe_limit_env("RH_PROBE_OPEN_LIMIT_SECS", PROBE_OPEN_LIMIT_SECS),
-            io_limit_secs: probe_limit_env("RH_PROBE_IO_LIMIT_SECS", PROBE_IO_LIMIT_SECS),
-            min_limit_secs: probe_limit_env("RH_PROBE_MIN_LIMIT_SECS", PROBE_MIN_LIMIT_SECS),
-        }
-    }
-}
+/// serial_node.REOPEN_INTERVAL_SECS: time between attempts to reopen a serial
+/// port lost due to an I/O error
+pub const REOPEN_INTERVAL_SECS: f64 = 2.0;
+/// serial_node.REOPEN_S32_DELAY_SECS: delay after reopening an S32_BPill port
+/// (and a network port) before communicating with the node
+pub const REOPEN_S32_DELAY_SECS: f64 = 0.25;
+/// serial_node.NET_NO_DATA_LIMIT: consecutive reads with no reply after which
+/// a network port counts as lost
+pub const NET_NO_DATA_LIMIT: u32 = 8;
+/// serial_node.NET_NO_DATA_SECS: once it has also sent nothing for this long
+pub const NET_NO_DATA_SECS: f64 = 2.0;
+/// serial_node.NET_STABLE_SECS: a network port lost again sooner than this
+/// after a reopen is retried less often
+pub const NET_STABLE_SECS: f64 = 30.0;
 
 #[allow(dead_code)]
 /// Node API 36+: does the RX module hold the frequency we just wrote?
@@ -304,7 +274,162 @@ pub fn decode_lap_stats(api_level: u16, data: &[u8]) -> Option<LapStats> {
     Some(stats)
 }
 
+//
+// Probing of a port added at runtime: the blocking calls are done on a worker
+// thread and are limited in time, so that a device that is not a node (or is
+// in a bad state) can't stall the server (serial_node.py PROBE_* / ProbeSerial).
+//
+/// serial_node.PROBE_TIME_LIMIT_SECS: limit for finding a node on a port
+pub const PROBE_TIME_LIMIT_SECS: f64 = 30.0;
+/// serial_node.PROBE_OPEN_LIMIT_SECS: limit for opening the port (slow if Bluetooth)
+pub const PROBE_OPEN_LIMIT_SECS: f64 = 20.0;
+/// serial_node.PROBE_IO_LIMIT_SECS: limit for closing the port, or for one transfer
+pub const PROBE_IO_LIMIT_SECS: f64 = 5.0;
+/// serial_node.PROBE_MIN_LIMIT_SECS: a call is given at least this time
+pub const PROBE_MIN_LIMIT_SECS: f64 = 1.0;
+/// serial_node.PROBE_THREAD_IO: reads and writes block the server only on Windows
+pub const PROBE_THREAD_IO: bool = cfg!(windows);
+
+/// The probe time limits (serial_node.PROBE_* module constants).  The Python
+/// tests patch those constants; here the values can be overridden through the
+/// RH_PROBE_* environment variables for the integration tests.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProbeLimits {
+    pub time_limit_secs: f64,
+    pub open_limit_secs: f64,
+    pub io_limit_secs: f64,
+    pub min_limit_secs: f64,
+}
+
+fn probe_limit_env(name: &str, default: f64) -> f64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(default)
+}
+
+impl Default for ProbeLimits {
+    fn default() -> Self {
+        ProbeLimits {
+            time_limit_secs: probe_limit_env("RH_PROBE_TIME_LIMIT_SECS", PROBE_TIME_LIMIT_SECS),
+            open_limit_secs: probe_limit_env("RH_PROBE_OPEN_LIMIT_SECS", PROBE_OPEN_LIMIT_SECS),
+            io_limit_secs: probe_limit_env("RH_PROBE_IO_LIMIT_SECS", PROBE_IO_LIMIT_SECS),
+            min_limit_secs: probe_limit_env("RH_PROBE_MIN_LIMIT_SECS", PROBE_MIN_LIMIT_SECS),
+        }
+    }
+}
+
 // -- serial node --
+
+/// One open serial link: a physical node board (serialport crate) or a
+/// network node behind a "socket://host:port" bridge (serial_node.py
+/// new_port_obj: serial.serial_for_url for URL ports).
+pub enum SerialLink {
+    Tty(Box<dyn serialport::SerialPort>),
+    Tcp(url_port::TcpSerialPort),
+}
+
+impl SerialLink {
+    /// reset_input_buffer / flushInput
+    pub fn clear_input(&mut self) {
+        match self {
+            SerialLink::Tty(sp) => {
+                let _ = sp.clear(serialport::ClearBuffer::Input);
+            }
+            SerialLink::Tcp(t) => t.clear_input(),
+        }
+    }
+
+    /// pyserial in_waiting
+    pub fn bytes_to_read(&self) -> u32 {
+        match self {
+            SerialLink::Tty(sp) => sp.bytes_to_read().unwrap_or(0),
+            SerialLink::Tcp(t) => t.bytes_to_read(),
+        }
+    }
+
+    /// url_port.open_port_alive: False if the connection was closed or failed
+    /// (only network ports have a socket to check)
+    pub fn alive(&self) -> bool {
+        match self {
+            SerialLink::Tty(_) => false,
+            SerialLink::Tcp(t) => url_port::open_port_alive(t),
+        }
+    }
+}
+
+impl Read for SerialLink {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            SerialLink::Tty(sp) => sp.read(buf),
+            SerialLink::Tcp(t) => t.read(buf),
+        }
+    }
+}
+
+impl Write for SerialLink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            SerialLink::Tty(sp) => sp.write(buf),
+            SerialLink::Tcp(t) => t.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            SerialLink::Tty(sp) => sp.flush(),
+            SerialLink::Tcp(t) => t.flush(),
+        }
+    }
+}
+
+impl ProbePort for SerialLink {
+    fn reset_input(&mut self) {
+        self.clear_input();
+    }
+
+    fn write_bytes(&mut self, data: &[u8]) -> bool {
+        self.write_all(data).is_ok()
+    }
+
+    fn read_bytes(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.read(buf)
+    }
+}
+
+/// Per-port state shared by the nodes of one serial port (serial_node.py's
+/// rh_* attributes on the serial object: a multi-node processor shares one
+/// connection).
+struct PortState {
+    reopen_pending: AtomicBool,
+    reopen_count: AtomicU32,
+    reopen_wait: Mutex<f64>,
+    reopened_time: Mutex<f64>,
+    next_reopen_time: Mutex<f64>,
+    no_data_count: AtomicU32,
+    last_data_time: Mutex<f64>,
+    reopen_in_progress: AtomicBool,
+}
+
+impl PortState {
+    fn new(url: bool) -> Self {
+        PortState {
+            reopen_pending: AtomicBool::new(false),
+            reopen_count: AtomicU32::new(0),
+            reopen_wait: Mutex::new(if url {
+                url_port::RETRY_MIN_SECS
+            } else {
+                REOPEN_INTERVAL_SECS
+            }),
+            reopened_time: Mutex::new(-NET_STABLE_SECS),
+            next_reopen_time: Mutex::new(0.0),
+            no_data_count: AtomicU32::new(0),
+            last_data_time: Mutex::new(0.0),
+            reopen_in_progress: AtomicBool::new(false),
+        }
+    }
+}
 
 pub struct SerialNode {
     pub port: String,
@@ -324,20 +449,19 @@ pub struct SerialNode {
     pub enter_at_level: i64,
     pub exit_at_level: i64,
     pub baud: u32,
-    pub serial: Arc<Mutex<Option<Box<dyn serialport::SerialPort>>>>,
+    pub serial: Arc<Mutex<Option<SerialLink>>>,
     /// node loop time (us) from the last lap-stats read; the band scanner's
     /// dwell time is derived from it (RHInterface.scan_dwell_secs)
     pub loop_time: std::sync::atomic::AtomicU32,
     /// True while the band scanner has the node reserved (scan_hold)
     pub scan_hold: std::sync::atomic::AtomicBool,
-    /// incremented each time the port is reopened (serial_node.rh_reopen_count):
-    /// the band scanner re-checks the module's scanner modes after a reopen;
-    /// shared by all seats on the port (the serial object is shared)
-    reopen_count: Arc<std::sync::atomic::AtomicU32>,
-    /// serial_node.rh_reopen_pending: the port failed an I/O read and is
-    /// waiting to be reopened (RHInterface._port_lost); shared by all seats
-    /// on the port
-    reopen_pending: Arc<std::sync::atomic::AtomicBool>,
+    /// per-port reopen/lost state (serial_node.rh_reopen_* on the serial
+    /// object): shared by every seat of a multi-node processor; the band
+    /// scanner re-checks the module's scanner modes after a reopen
+    port_state: Arc<PortState>,
+    /// delay after a reopen before communicating with the node
+    /// (serial_node.rh_reopen_delay_secs)
+    reopen_delay_secs: f64,
     /// monotonic time before which the port is not used (after a node restart
     /// or reopen, serial_node.rh_ready_time)
     ready_time: Arc<Mutex<f64>>,
@@ -369,8 +493,8 @@ impl Clone for SerialNode {
             scan_hold: std::sync::atomic::AtomicBool::new(
                 self.scan_hold.load(std::sync::atomic::Ordering::Relaxed),
             ),
-            reopen_count: self.reopen_count.clone(),
-            reopen_pending: self.reopen_pending.clone(),
+            port_state: self.port_state.clone(),
+            reopen_delay_secs: self.reopen_delay_secs,
             ready_time: self.ready_time.clone(),
             probe: self.probe.clone(),
         }
@@ -378,6 +502,78 @@ impl Clone for SerialNode {
 }
 
 impl SerialNode {
+    /// New node on a freshly opened link (serial_node.discover).
+    fn new(port: &str, node_index: usize, baud: u32, link: SerialLink) -> SerialNode {
+        let url = url_port::is_url_port(port);
+        SerialNode {
+            port: port.to_string(),
+            node_index,
+            multi_node_index: -1,
+            curnode_holder: None,
+            api_level: 0,
+            feat_flags: 0,
+            firmware_version: String::new(),
+            firmware_proctype: String::new(),
+            firmware_timestamp: String::new(),
+            frequency: 0,
+            enter_at_level: 0,
+            exit_at_level: 0,
+            baud,
+            serial: Arc::new(Mutex::new(Some(link))),
+            loop_time: std::sync::atomic::AtomicU32::new(0),
+            scan_hold: std::sync::atomic::AtomicBool::new(false),
+            port_state: Arc::new(PortState::new(url)),
+            reopen_delay_secs: if url {
+                REOPEN_S32_DELAY_SECS
+            } else {
+                BOOTLOADER_CHILL_TIME
+            },
+            ready_time: Arc::new(Mutex::new(0.0)),
+            probe: None,
+        }
+    }
+
+    /// True for a network port ("socket://host:port")
+    pub fn is_url(&self) -> bool {
+        url_port::is_url_port(&self.port)
+    }
+
+    /// True while a lost network port is waiting to be reopened
+    pub fn reopen_pending(&self) -> bool {
+        self.port_state.reopen_pending.load(Ordering::Relaxed)
+    }
+
+    /// Marks the port as lost or reopened (RHInterface._port_lost); shared by
+    /// all seats on the port.
+    pub fn set_reopen_pending(&self, pending: bool) {
+        self.port_state.reopen_pending.store(pending, Ordering::Relaxed);
+    }
+
+    /// serial_node.open_port_answers: probe the open port for a node
+    pub fn open_port_answers(&self) -> bool {
+        let mut guard = self.serial.lock().unwrap();
+        match guard.as_mut() {
+            Some(link) => url_port::open_port_answers(link),
+            None => false,
+        }
+    }
+
+    /// url_port.open_port_alive: False if the connection was closed or failed
+    pub fn open_port_alive(&self) -> bool {
+        let guard = self.serial.lock().unwrap();
+        match guard.as_ref() {
+            Some(link) => link.alive(),
+            None => false,
+        }
+    }
+
+    /// The port's current input buffer, discarded
+    pub fn clear_input(&self) {
+        if let Some(link) = self.serial.lock().unwrap().as_mut() {
+            link.clear_input();
+        }
+    }
+
     /// For multi-node processors: select this node's slot on the shared
     /// serial link (serial_node.py check_set_multi_node_index).
     fn ensure_multi_index(&self) -> bool {
@@ -403,7 +599,7 @@ impl SerialNode {
                 let Some(ser) = guard.as_mut() else {
                     return false;
                 };
-                let _ = ser.clear(serialport::ClearBuffer::Input);
+                ser.clear_input();
                 let payload = vec![WRITE_CURNODE_INDEX, self.multi_node_index as u8,
                     calculate_checksum(&[self.multi_node_index as u8])];
                 if ser.write_all(&payload).is_err() {
@@ -438,26 +634,40 @@ impl SerialNode {
     }
 
     pub fn read_block(&self, command: u8, size: usize) -> Option<Vec<u8>> {
+        if self.is_url() && !self.port_available() {
+            return None;
+        }
         if !self.ensure_multi_index() {
             return None;
         }
-        let mut guard = self.serial.lock().unwrap();
-        let ser = guard.as_mut()?;
         for _ in 0..=MAX_RETRY_COUNT {
-            let _ = ser.clear(serialport::ClearBuffer::Input);
-            if ser.write_all(&[command]).is_err() {
-                continue;
+            let (read_ok, buf) = {
+                let mut guard = self.serial.lock().unwrap();
+                let Some(ser) = guard.as_mut() else {
+                    return None;
+                };
+                ser.clear_input();
+                if ser.write_all(&[command]).is_err() {
+                    continue;
+                }
+                let mut buf = vec![0u8; size + 1];
+                let ok = ser.read_exact(&mut buf).is_ok();
+                (ok, buf)
+            };
+            if self.is_url() && self.url_port_silent(read_ok) {
+                return None; // network port closed as lost; reopened once the node answers again
             }
-            let mut buf = vec![0u8; size + 1];
-            match ser.read_exact(&mut buf) {
-                Ok(_) if validate_checksum(&buf) => return Some(buf[..size].to_vec()),
-                _ => {}
+            if read_ok && validate_checksum(&buf) {
+                return Some(buf[..size].to_vec());
             }
         }
         None
     }
 
     pub fn write_block(&self, command: u8, data: &[u8]) -> bool {
+        if self.is_url() && !self.port_available() {
+            return false;
+        }
         if !self.ensure_multi_index() {
             return false;
         }
@@ -468,12 +678,18 @@ impl SerialNode {
         let mut payload = vec![command];
         payload.extend_from_slice(data);
         payload.push(calculate_checksum(data));
+        let mut ok = false;
         for _ in 0..=MAX_RETRY_COUNT {
             if ser.write_all(&payload).is_ok() {
-                return true;
+                ok = true;
+                break;
             }
         }
-        false
+        drop(guard);
+        if !ok && self.is_url() {
+            self.handle_port_error("write error");
+        }
+        ok
     }
 
     pub fn read_frequency(&self) -> Option<u16> {
@@ -539,19 +755,136 @@ impl SerialNode {
 
     /// Number of times this node's serial port has been reopened.
     pub fn reopen_count(&self) -> u32 {
-        self.reopen_count.load(std::sync::atomic::Ordering::Relaxed)
+        self.port_state.reopen_count.load(Ordering::Relaxed)
     }
 
-    /// serial_node.rh_reopen_pending / RHInterface._port_lost: True when the
-    /// node's serial port was lost (I/O error) and is waiting to be reopened.
-    pub fn reopen_pending(&self) -> bool {
-        self.reopen_pending.load(std::sync::atomic::Ordering::Relaxed)
+    /// serial_node._url_port_silent: counts consecutive reads with no reply on
+    /// a network port.  A connection whose far end is gone without closing it
+    /// (cable pulled, bridge powered off) gives no I/O error, only timeouts, so
+    /// after NET_NO_DATA_LIMIT of them, with nothing received for
+    /// NET_NO_DATA_SECS, the port is closed as lost (and reopened later);
+    /// returns True then.
+    fn url_port_silent(&self, got_data: bool) -> bool {
+        let now = crate::state::monotonic();
+        if got_data {
+            self.port_state.no_data_count.store(0, Ordering::Relaxed);
+            *self.port_state.last_data_time.lock().unwrap() = now;
+            return false;
+        }
+        let count = self
+            .port_state
+            .no_data_count
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        // both a run of empty reads and a quiet time, so that a node that just
+        // doesn't answer one command (its retries) is not taken for a lost
+        // connection
+        if count < NET_NO_DATA_LIMIT
+            || now - *self.port_state.last_data_time.lock().unwrap() < NET_NO_DATA_SECS
+        {
+            return false;
+        }
+        self.port_state.no_data_count.store(0, Ordering::Relaxed);
+        self.handle_port_error("no response from network node");
+        true
     }
 
-    /// Marks the port as lost or reopened; shared by all seats on the port.
-    pub fn set_reopen_pending(&self, pending: bool) {
-        self.reopen_pending
-            .store(pending, std::sync::atomic::Ordering::Relaxed);
+    /// serial_node.handle_port_error: closes the serial port after an I/O
+    /// error (logged once) so that it gets reopened later.
+    pub fn handle_port_error(&self, reason: &str) {
+        if self.port_state.reopen_pending.load(Ordering::Relaxed) {
+            return;
+        }
+        tracing::warn!(
+            "Lost connection to serial port '{}' ({}); will try to reopen it",
+            self.port,
+            reason
+        );
+        self.close_serial();
+        let now = crate::state::monotonic();
+        let mut wait_secs = REOPEN_INTERVAL_SECS;
+        if self.is_url() {
+            let reopened = *self.port_state.reopened_time.lock().unwrap();
+            if now - reopened < NET_STABLE_SECS {
+                // keeps getting lost
+                let mut wait = self.port_state.reopen_wait.lock().unwrap();
+                wait_secs = url_port::next_retry_delay(*wait);
+                *wait = wait_secs;
+            } else {
+                *self.port_state.reopen_wait.lock().unwrap() = wait_secs;
+            }
+        }
+        *self.port_state.next_reopen_time.lock().unwrap() = now + wait_secs;
+        self.port_state.reopen_pending.store(true, Ordering::Relaxed);
+    }
+
+    /// serial_node.port_available: True if the port is usable; a lost network
+    /// port is reopened in the background once its retry time arrives.
+    pub fn port_available(&self) -> bool {
+        if self.scan_hold() || !self.port_ready() {
+            return false;
+        }
+        if self.is_url() && self.port_state.reopen_pending.load(Ordering::Relaxed) {
+            let now = crate::state::monotonic();
+            if now < *self.port_state.next_reopen_time.lock().unwrap() {
+                return false;
+            }
+            *self.port_state.next_reopen_time.lock().unwrap() = now + REOPEN_INTERVAL_SECS;
+            self.start_url_port_reopen();
+            return false;
+        }
+        true
+    }
+
+    fn start_url_port_reopen(&self) {
+        if self.port_state.reopen_in_progress.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let node = self.clone();
+        std::thread::spawn(move || {
+            node.url_port_reopen();
+            node.port_state
+                .reopen_in_progress
+                .store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// serial_node._url_port_reopen: reopens a lost network port if a node
+    /// answers on it (a bridge may accept connections with no node behind it).
+    /// No other I/O is done on the port while its reopen is pending.
+    fn url_port_reopen(&self) {
+        let mut answered = false;
+        match open_serial_port(&self.port, self.baud) {
+            Ok(link) => {
+                *self.serial.lock().unwrap() = Some(link);
+                std::thread::sleep(std::time::Duration::from_secs_f64(self.reopen_delay_secs));
+                let mut guard = self.serial.lock().unwrap();
+                if let Some(link) = guard.as_mut() {
+                    answered = url_port::open_port_answers(link);
+                }
+                if !answered {
+                    *guard = None;
+                }
+            }
+            Err(e) => debug!("Unable to reopen '{}': {}", self.port, e),
+        }
+        if !answered {
+            let mut wait = self.port_state.reopen_wait.lock().unwrap();
+            *wait = url_port::next_retry_delay(*wait);
+            *self.port_state.next_reopen_time.lock().unwrap() =
+                crate::state::monotonic() + *wait;
+            return;
+        }
+        let now = crate::state::monotonic();
+        self.port_state.no_data_count.store(0, Ordering::Relaxed);
+        *self.port_state.last_data_time.lock().unwrap() = now;
+        *self.port_state.reopened_time.lock().unwrap() = now;
+        self.port_state.reopen_count.fetch_add(1, Ordering::Relaxed);
+        if let Some(holder) = &self.curnode_holder {
+            *holder.lock().unwrap() = -1; // current multi-node index on processor is unknown
+        }
+        self.port_state.reopen_pending.store(false, Ordering::Relaxed);
+        info!("Reopened serial port '{}'", self.port);
     }
 
     /// True while the band scanner has the node reserved for its own use.
@@ -603,7 +936,7 @@ impl SerialNode {
         let Some(sp) = guard.as_mut() else {
             return None;
         };
-        let _ = sp.clear(serialport::ClearBuffer::Input);
+        sp.clear_input();
         if sp.write_all(format!("{}\n", line_str).as_bytes()).is_err() {
             return None;
         }
@@ -615,7 +948,7 @@ impl SerialNode {
         while crate::state::monotonic() < deadline
             && (reply_match.is_some() || reply_data.len() < TEXT_REPLY_MAX_BYTES)
         {
-            let waiting = sp.bytes_to_read().unwrap_or(0) as usize;
+            let waiting = sp.bytes_to_read() as usize;
             let want = waiting.max(1).min(buf.len());
             if let Ok(n) = sp.read(&mut buf[..want]) {
                 reply_data.extend_from_slice(&buf[..n]);
@@ -655,8 +988,9 @@ impl SerialNode {
     /// the node settings are restored (as after a reconnect).
     pub fn set_restarted_with(&self, ready_secs: f64) {
         *self.ready_time.lock().unwrap() = crate::state::monotonic() + ready_secs;
-        self.reopen_count
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.port_state
+            .reopen_count
+            .fetch_add(1, Ordering::Relaxed);
         if let Some(holder) = &self.curnode_holder {
             *holder.lock().unwrap() = -1; // current multi-node index unknown
         }
@@ -699,10 +1033,10 @@ impl SerialNode {
         let Some(ser) = guard.as_mut() else {
             return Vec::new();
         };
-        let count = match ser.bytes_to_read() {
-            Ok(n) if n > 0 => n as usize,
-            _ => return Vec::new(),
-        };
+        let count = ser.bytes_to_read() as usize;
+        if count == 0 {
+            return Vec::new();
+        }
         let mut buf = vec![0u8; count];
         match ser.read(&mut buf) {
             Ok(n) => {
@@ -768,17 +1102,13 @@ impl SerialNode {
     /// re-plug, node reset, ...).  Swaps the new port into the shared
     /// handle in place, so all slot clones pick it up.
     pub fn reopen(&self) -> bool {
-        match serialport::new(&self.port, self.baud)
-            .timeout(std::time::Duration::from_millis(250))
-            .open()
-        {
-            Ok(sp) => {
+        match open_serial_port(&self.port, self.baud) {
+            Ok(link) => {
                 let mut guard = self.serial.lock().unwrap();
-                *guard = Some(sp);
-                self.reopen_pending
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
-                self.reopen_count
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                *guard = Some(link);
+                self.port_state
+                    .reopen_count
+                    .fetch_add(1, Ordering::Relaxed);
                 true
             }
             Err(e) => {
@@ -1164,6 +1494,26 @@ fn open_port_for_probe(
     Ok((sp, Some(shared)))
 }
 
+/// Opens a serial port or a network port ("socket://host:port"): a URL port
+/// is connected to with a time limit and its socket tuned (serial_node.py
+/// open_serial_port / new_port_obj).
+fn open_serial_port(port_path: &str, baud: u32) -> Result<SerialLink, String> {
+    if url_port::is_url_port(port_path) {
+        url_port::TcpSerialPort::open(port_path, baud)
+            .map(SerialLink::Tcp)
+            .map_err(|e| e.to_string())
+    } else {
+        serialport::new(port_path, baud)
+            .timeout(std::time::Duration::from_millis(250))
+            .open()
+            .map(SerialLink::Tty)
+            .map_err(|e| {
+                debug!("Cannot open {}: {}", port_path, e);
+                e.to_string()
+            })
+    }
+}
+
 /// Reads and validates the revision code.  Returns the API level when
 /// the verification byte matches (serial_node.py discovery).
 fn probe_api_level(node: &SerialNode) -> Option<u16> {
@@ -1206,6 +1556,108 @@ fn port_cache_key(port: &str) -> String {
     port.trim_start_matches("/dev/").to_string()
 }
 
+/// Discovers RH serial nodes on the given port paths, mirroring
+/// serial_node.py discover(): tries each baud rate, validates the
+/// revision-code verification byte, and expands multi-node processors
+/// into per-slot nodes.
+///
+/// When `cache_path` is given, the last successful baud per port is
+/// persisted there and tried first on the next discovery, falling back
+/// to the standard SERIAL_BAUD_RATES order on failure.
+/// Reads the node's identity and current settings once its revision code was
+/// validated (serial_node.py discover read-revision branch).
+fn read_node_details(mut base: SerialNode, api_level: u16) -> SerialNode {
+    base.api_level = api_level;
+    if api_level >= 32 {
+        if let Some(d) = base.read_block(READ_RHFEAT_FLAGS, 2) {
+            base.feat_flags = unpack_16(&d);
+        }
+    }
+    if api_level >= 34 {
+        if let Some(d) = base.read_block(READ_FW_VERSION, 16) {
+            base.firmware_version = String::from_utf8_lossy(&d).trim_end_matches('\0').to_string();
+        }
+        if api_level >= 35 {
+            if let Some(d) = base.read_block(READ_FW_PROCTYPE, 16) {
+                base.firmware_proctype =
+                    String::from_utf8_lossy(&d).trim_end_matches('\0').to_string();
+            }
+        }
+        // read_firmware_timestamp: READ_FW_BUILDDATE + READ_FW_BUILDTIME
+        if let Some(d) = base.read_block(READ_FW_BUILDDATE, 16) {
+            let date = String::from_utf8_lossy(&d).trim_end_matches('\0').to_string();
+            base.firmware_timestamp = match base.read_block(READ_FW_BUILDTIME, 16) {
+                Some(t) => format!(
+                    "{} {}",
+                    date,
+                    String::from_utf8_lossy(&t).trim_end_matches('\0')
+                ),
+                None => date,
+            };
+        }
+    }
+    if let Some(f) = base.read_frequency() {
+        base.frequency = f;
+    }
+    if let Some(v) = base.read_enter_at_level() {
+        base.enter_at_level = v as i64;
+    }
+    if let Some(v) = base.read_exit_at_level() {
+        base.exit_at_level = v as i64;
+    }
+    base
+}
+
+/// Adds the node(s) found on a port to the list: one for a single-node
+/// processor or `multi_count` slots for a multi-node one (serial_node.py
+/// discover).
+fn push_discovered_nodes(
+    nodes: &mut Vec<SerialNode>,
+    base: &SerialNode,
+    api_level: u16,
+    multi_count: i32,
+    port_path: &str,
+    baud: u32,
+) {
+    if multi_count <= 1 {
+        info!(
+            "Serial node {} found at {} (baud {}, API {}, fw {} {})",
+            nodes.len() + 1,
+            port_path,
+            baud,
+            api_level,
+            base.firmware_proctype,
+            base.firmware_version
+        );
+        nodes.push(base.clone());
+        return;
+    }
+    info!(
+        "Serial multi-node found at {} (baud {}, API {}, fw {} {}), count={}",
+        port_path, baud, api_level, base.firmware_proctype, base.firmware_version, multi_count
+    );
+    let holder = Arc::new(Mutex::new(-1i32));
+    for slot in 0..multi_count {
+        let mut slot_node = base.clone();
+        slot_node.node_index = nodes.len() + slot as usize;
+        slot_node.multi_node_index = slot;
+        slot_node.curnode_holder = Some(holder.clone());
+        if let Some(d) = slot_node.read_block(READ_NODE_SLOTIDX, 1) {
+            debug!("Slot {} reports slot index {}", slot, d[0]);
+        }
+        nodes.push(slot_node);
+    }
+}
+
+/// Discovers RH serial nodes on the given port paths, mirroring
+/// serial_node.py discover(): tries each baud rate, validates the
+/// revision-code verification byte, and expands multi-node processors
+/// into per-slot nodes.  A network node ("socket://host:port") is opened
+/// and probed once at 115200 baud (serial_node.py URL port handling).
+///
+/// When `cache_path` is given, the last successful baud per port is
+/// persisted there and tried first on the next discovery, falling back
+/// to the standard SERIAL_BAUD_RATES order on failure.
 /// Options mirroring serial_node.discover()'s arguments.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DiscoverOptions {
@@ -1266,6 +1718,18 @@ pub fn discover_runtime_nodes(
     )
 }
 
+/// Discovers RH serial nodes on the given port paths (serial_node.py
+/// discover); a network node ("socket://host:port") is opened and probed
+/// once at 115200 baud by discover_nodes_limits. (unit tests and plugged-in
+/// url/port experiments; the server itself uses the With/Runtime forms)
+#[allow(dead_code)]
+pub fn discover_nodes(
+    port_paths: &[String],
+    cache_path: Option<&std::path::Path>,
+) -> Vec<SerialNode> {
+    discover_nodes_with(port_paths, cache_path, DiscoverOptions::default())
+}
+
 /// Discovers RH serial nodes on the given port paths, mirroring
 /// serial_node.py discover(): tries each baud rate, validates the
 /// revision-code verification byte, and expands multi-node processors
@@ -1294,7 +1758,81 @@ pub fn discover_nodes_limits(
         .unwrap_or_default();
     let mut cache_dirty = false;
     let mut nodes = Vec::new();
-    for port_path in port_paths {
+    'ports: for port_path in port_paths {
+        if url_port::is_url_port(port_path) {
+            // network node ("socket://host:port"): nothing resets it on
+            // connect, and the baud rate means nothing (serial_node.py
+            // discover: URL port)
+            if url_port::url_port_address(port_path).is_none() {
+                warn!(
+                    "Unsupported port URL '{}' (use 'socket://host:port')",
+                    port_path
+                );
+                continue;
+            }
+            let baud = SERIAL_BAUD_RATES[0]; // serial_node.py SERIAL_BAUD_RATES[-1:] (115200)
+            let mut attempt_delay_secs = 0.25f64;
+            let mut found = false;
+            for _ in 0..2 {
+                attempt_delay_secs *= 2.0;
+                let link = match open_serial_port(port_path, baud) {
+                    Ok(link) => link,
+                    Err(e) => {
+                        warn!(
+                            "Error initializing configured serial node '{}':  {}",
+                            port_path, e
+                        );
+                        continue 'ports;
+                    }
+                };
+                let node = SerialNode::new(port_path, nodes.len(), baud, link);
+                std::thread::sleep(std::time::Duration::from_secs_f64(attempt_delay_secs));
+                node.clear_input(); // clear any messages that came in during delay
+                // for a network port check first (without the node I/O lock)
+                // that a node answers
+                if !node.open_port_answers() {
+                    node.close_serial();
+                    continue;
+                }
+                let api_level = match probe_api_level(&node) {
+                    Some(v) => v,
+                    None => {
+                        node.close_serial();
+                        continue;
+                    }
+                };
+                // multi-node processors (api >= 32)
+                let mut multi_count: i32 = 1;
+                if api_level >= 32 {
+                    if let Some(d) = node.read_block(READ_MULTINODE_COUNT, 1) {
+                        let c = d[0] as i32;
+                        if (0..=32).contains(&c) {
+                            multi_count = c;
+                        }
+                    }
+                }
+                let base = read_node_details(node, api_level);
+                if multi_count == 0 {
+                    info!(
+                        "Serial node (with zero modules) found at {} (baud {}, API {}, fw {})",
+                        port_path, baud, api_level, base.firmware_version
+                    );
+                } else {
+                    push_discovered_nodes(
+                        &mut nodes, &base, api_level, multi_count, port_path, baud,
+                    );
+                }
+                found = true;
+                break;
+            }
+            if !found {
+                warn!(
+                    "Unable to fetch revision code for serial node at \"{}\"",
+                    port_path
+                );
+            }
+            continue;
+        }
         // preferred baud first (last successful), then the standard order
         let mut baud_order: Vec<u32> = Vec::with_capacity(SERIAL_BAUD_RATES.len() + 1);
         let preferred = baud_cache.get(&port_cache_key(port_path)).copied();
@@ -1335,41 +1873,19 @@ pub fn discover_nodes_limits(
                     };
                 // delay after open (bootloader chill / node boot)
                 std::thread::sleep(Duration::from_millis(100 + attempt as u64 * 100));
-                let serial: Arc<Mutex<Option<Box<dyn serialport::SerialPort>>>> = match &probe {
-                    Some(shared) => Arc::new(Mutex::new(Some(Box::new(ProbeSerial::new(
+                let sp: Box<dyn serialport::SerialPort> = match &probe {
+                    Some(shared) => Box::new(ProbeSerial::new(
                         sp,
                         port_path,
                         shared.clone(),
                         limits,
-                    ))
-                        as Box<dyn serialport::SerialPort>))),
-                    None => Arc::new(Mutex::new(Some(sp))),
+                    )),
+                    None => sp,
                 };
-                let node = SerialNode {
-                    port: port_path.clone(),
-                    node_index: nodes.len(),
-                    multi_node_index: -1,
-                    curnode_holder: None,
-                    api_level: 0,
-                    feat_flags: 0,
-                    firmware_version: String::new(),
-                    firmware_proctype: String::new(),
-                    firmware_timestamp: String::new(),
-                    frequency: 0,
-                    enter_at_level: 0,
-                    exit_at_level: 0,
-                    baud,
-                    serial,
-                    probe,
-                    loop_time: std::sync::atomic::AtomicU32::new(0),
-                    scan_hold: std::sync::atomic::AtomicBool::new(false),
-                    reopen_count: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-                    reopen_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                    ready_time: Arc::new(Mutex::new(0.0)),
-                };
-                if let Some(ser) = node.serial.lock().unwrap().as_mut() {
-                    let _ = ser.clear(serialport::ClearBuffer::Input);
-                }
+                let mut node =
+                    SerialNode::new(port_path, nodes.len(), baud, SerialLink::Tty(sp));
+                node.probe = probe.clone();
+                node.clear_input();
                 let api_level = probe_api_level(&node);
                 if node.probe_stuck() {
                     // serial_node.discover: if getattr(node_serial_obj, 'rh_stuck', False)
@@ -1406,83 +1922,14 @@ pub fn discover_nodes_limits(
                 // serial_node.discover: end_probe() — the port is a normal
                 // serial port again once a node has been found
                 node.end_probe();
-
-                let mut base = node.clone();
-                base.api_level = api_level;
-                if api_level >= 32 {
-                    if let Some(d) = base.read_block(READ_RHFEAT_FLAGS, 2) {
-                        base.feat_flags = unpack_16(&d);
-                    }
-                }
-                if api_level >= 34 {
-                    if let Some(d) = base.read_block(READ_FW_VERSION, 16) {
-                        base.firmware_version =
-                            String::from_utf8_lossy(&d).trim_end_matches('\0').to_string();
-                    }
-                    if api_level >= 35 {
-                        if let Some(d) = base.read_block(READ_FW_PROCTYPE, 16) {
-                            base.firmware_proctype =
-                                String::from_utf8_lossy(&d).trim_end_matches('\0').to_string();
-                        }
-                    }
-                    // read_firmware_timestamp: READ_FW_BUILDDATE + READ_FW_BUILDTIME
-                    if let Some(d) = base.read_block(READ_FW_BUILDDATE, 16) {
-                        let date = String::from_utf8_lossy(&d).trim_end_matches('\0').to_string();
-                        base.firmware_timestamp = match base.read_block(READ_FW_BUILDTIME, 16) {
-                            Some(t) => format!(
-                                "{} {}",
-                                date,
-                                String::from_utf8_lossy(&t).trim_end_matches('\0')
-                            ),
-                            None => date,
-                        };
-                    }
-                }
-                if let Some(f) = base.read_frequency() {
-                    base.frequency = f;
-                }
-                if let Some(v) = base.read_enter_at_level() {
-                    base.enter_at_level = v as i64;
-                }
-                if let Some(v) = base.read_exit_at_level() {
-                    base.exit_at_level = v as i64;
-                }
-
+                let base = read_node_details(node.clone(), api_level);
                 if multi_count == 0 {
                     info!(
                         "Serial node (with zero modules) found at {} (baud {}, API {}, fw {})",
                         port_path, baud, api_level, base.firmware_version
                     );
-                    found = true;
-                    baud_cache.insert(port_cache_key(port_path), baud);
-                    cache_dirty = true;
-                    break 'bauds; // nothing to race on; do not add
-                }
-
-                if multi_count <= 1 {
-                    info!(
-                        "Serial node {} found at {} (baud {}, API {}, fw {} {})",
-                        nodes.len() + 1, port_path, baud, api_level,
-                        base.firmware_proctype, base.firmware_version
-                    );
-                    nodes.push(base.clone());
                 } else {
-                    info!(
-                        "Serial multi-node found at {} (baud {}, API {}, fw {} {}), count={}",
-                        port_path, baud, api_level,
-                        base.firmware_proctype, base.firmware_version, multi_count
-                    );
-                    let holder = Arc::new(Mutex::new(-1i32));
-                    for slot in 0..multi_count {
-                        let mut slot_node = base.clone();
-                        slot_node.node_index = nodes.len() + slot as usize;
-                        slot_node.multi_node_index = slot;
-                        slot_node.curnode_holder = Some(holder.clone());
-                        if let Some(d) = slot_node.read_block(READ_NODE_SLOTIDX, 1) {
-                            debug!("Slot {} reports slot index {}", slot, d[0]);
-                        }
-                        nodes.push(slot_node);
-                    }
+                    push_discovered_nodes(&mut nodes, &base, api_level, multi_count, port_path, baud);
                 }
                 found = true;
                 drop(base);
@@ -1529,6 +1976,7 @@ impl NodeLink for SerialNode {
         self.api_level
     }
 }
+
 
 /// Write a 16-bit value and read it back until the node agrees, at most
 /// `MAX_RETRY_COUNT` times (RHInterface.set_and_validate_value_16). Returns
@@ -1617,8 +2065,8 @@ impl SerialNode {
             serial: Arc::new(Mutex::new(None)),
             loop_time: std::sync::atomic::AtomicU32::new(0),
             scan_hold: std::sync::atomic::AtomicBool::new(false),
-            reopen_count: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            reopen_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            port_state: Arc::new(PortState::new(false)),
+            reopen_delay_secs: BOOTLOADER_CHILL_TIME,
             ready_time: Arc::new(Mutex::new(0.0)),
             probe: None,
         }
@@ -1626,8 +2074,7 @@ impl SerialNode {
 
     /// Simulates a successful port reopen (test helper).
     pub fn set_test_reopen_count(&self, count: u32) {
-        self.reopen_count
-            .store(count, std::sync::atomic::Ordering::Relaxed);
+        self.port_state.reopen_count.store(count, Ordering::Relaxed);
     }
 }
 
@@ -1878,6 +2325,124 @@ mod tests {
         let seat = FakeSeat::with_api(20);
         assert!(set_frequency_verified(&seat, 0));
         assert_eq!(frequency_writes(&seat), vec![pack_16(5800)]);
+    }
+
+    // -- network serial ports (url_port.py / serial_node.py URL handling) ----
+
+    #[test]
+    fn discovers_nodes_over_socket_url() {
+        let fake = crate::url_port::fake_node::FakeNode::start(2);
+        let url = format!("socket://127.0.0.1:{}", fake.port());
+        let nodes = discover_nodes(&[url], None);
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].api_level, 36);
+        assert_eq!(nodes[0].firmware_version, "1.2.3");
+        assert_eq!(
+            nodes.iter().map(|n| n.multi_node_index).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        // one connection for the multi-node processor
+        assert!(Arc::ptr_eq(&nodes[0].serial, &nodes[1].serial));
+        // a network port is reopened after the short network delay
+        assert_eq!(nodes[0].reopen_delay_secs, REOPEN_S32_DELAY_SECS);
+
+        // protocol I/O over the socket: the seat is selected, then read/write
+        let data = nodes[1].read_block(0x0D, 8).expect("read block");
+        assert_eq!(data, vec![0, 0x03, 0xE8, 50, 120, 0, 0x07, 0xD0]);
+        assert_eq!(fake.cur(), 1);
+        assert!(nodes[0].write_block(0x51, &pack_16(5917)));
+        let read = nodes[0].read_block(0x03, 2).expect("read frequency");
+        assert_eq!(unpack_16(&read), 5917);
+        assert_eq!(fake.freq(0), 5917);
+    }
+
+    #[test]
+    fn unsupported_urls_are_skipped() {
+        let fake = crate::url_port::fake_node::FakeNode::start(1);
+        let url = format!("socket://127.0.0.1:{}", fake.port());
+        let nodes = discover_nodes(
+            &[
+                format!("rfc2217://127.0.0.1:{}", fake.port()),
+                format!(" {}", url),
+                "nosuch://x:1".to_string(),
+                url.clone(),
+            ],
+            None,
+        );
+        assert_eq!(nodes.len(), 1);
+    }
+
+    #[test]
+    fn unreachable_url_port_is_empty_quickly() {
+        let free = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let url = format!("socket://127.0.0.1:{}", free);
+        let start = std::time::Instant::now();
+        let nodes = discover_nodes(&[url], None);
+        assert!(nodes.is_empty());
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    #[test]
+    fn unanswered_command_does_not_mark_a_network_port_lost() {
+        // mirror src/tests/test_socket_ports.py::test_unanswered_command: a
+        // node that does not answer one command is not a lost connection
+        let fake = crate::url_port::fake_node::FakeNode::start(1);
+        let url = format!("socket://127.0.0.1:{}", fake.port());
+        let nodes = discover_nodes(&[url], None);
+        assert_eq!(nodes.len(), 1);
+        let node = &nodes[0];
+        fake.set_ignore(0x23);
+        for _ in 0..4 {
+            assert!(node.read_block(0x23, 1).is_none());
+            assert!(node.read_block(0x0D, 8).is_some());
+        }
+        assert!(!node.reopen_pending());
+        assert!(fake.read_replies() > 0);
+    }
+
+    #[test]
+    fn silent_network_port_is_lost_and_reopened() {
+        let fake = crate::url_port::fake_node::FakeNode::start(1);
+        let url = format!("socket://127.0.0.1:{}", fake.port());
+        let nodes = discover_nodes(&[url], None);
+        assert_eq!(nodes.len(), 1);
+        let node = &nodes[0];
+        assert!(node.read_block(0x0D, 8).is_some());
+
+        // a far end that stops answering (cable pulled) gives only timeouts:
+        // the port is marked lost after NET_NO_DATA_LIMIT reads and
+        // NET_NO_DATA_SECS quiet, and its connection is closed
+        fake.set_silent(true);
+        let mut reads = 0;
+        while !node.reopen_pending() && reads < 30 {
+            node.read_block(0x0D, 8);
+            reads += 1;
+        }
+        assert!(node.reopen_pending(), "port not marked lost");
+        assert!(!node.open_port_alive());
+        assert!(node.read_block(0x0D, 8).is_none());
+
+        // answering again: the port is reopened in the background after the
+        // retry delay (url_port.next_retry_delay)
+        fake.set_silent(false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            node.port_available();
+            if !node.reopen_pending() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "port not reopened (wait {:?})",
+                *node.port_state.reopen_wait.lock().unwrap()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(node.reopen_count(), 1);
+        assert!(node.read_block(0x0D, 8).is_some());
     }
 
     // -- probing a runtime-added port (serial_node.py ProbeSerial) ------------
