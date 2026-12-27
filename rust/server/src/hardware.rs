@@ -58,6 +58,9 @@ pub struct HardwareInterface {
     /// lost ports that were warned about
     /// (server.check_lost_serial_ports.warned_ports)
     warned_ports: HashSet<String>,
+    /// S32_BPill board flag (serial_node.discover isS32BPillFlag): set from
+    /// the GENERAL.FORCE_S32_BPILL_FLAG config item (Rust has no GPIO detect)
+    is_s32_bpill: bool,
 }
 
 /// consecutive failed update passes before attempting a port reopen
@@ -183,7 +186,7 @@ mod identity_tests {
 }
 
 impl HardwareInterface {
-    pub fn new(port_names: &[String]) -> Self {
+    pub fn new(port_names: &[String], is_s32_bpill: bool) -> Self {
         HardwareInterface {
             nodes: Vec::new(),
             port_names: port_names.to_vec(),
@@ -207,6 +210,7 @@ impl HardwareInterface {
             lost_ports: HashSet::new(),
             lost_times: HashMap::new(),
             warned_ports: HashSet::new(),
+            is_s32_bpill,
         }
     }
 
@@ -223,10 +227,17 @@ impl HardwareInterface {
                 }
             })
             .collect();
-        self.nodes = serial::discover_nodes(&port_paths, cache_path)
-            .into_iter()
-            .map(Arc::new)
-            .collect();
+        // serial_node.discover(idxOffset, config, isS32BPillFlag): configured
+        // ports (no 'ports' argument)
+        let discovered = serial::discover_nodes_with(
+            &port_paths,
+            cache_path,
+            serial::DiscoverOptions {
+                runtime_ports: false,
+                is_s32_bpill: self.is_s32_bpill,
+            },
+        );
+        self.nodes = discovered.into_iter().map(Arc::new).collect();
         let n = self.nodes.len();
         // nodes with API level >= 13 do on-board crossing detection and
         // report full lap stats; older nodes need server-side detection
@@ -596,7 +607,15 @@ impl HardwareInterface {
             return;
         }
         tracing::info!("New serial port(s) detected: {:?}", port_paths);
-        let found = serial::discover_nodes(&port_paths, None);
+        // check_serial_ports_appeared -> add_serial_ports: ports added at runtime
+        let found = serial::discover_nodes_with(
+            &port_paths,
+            None,
+            serial::DiscoverOptions {
+                runtime_ports: true,
+                is_s32_bpill: self.is_s32_bpill,
+            },
+        );
         for p in &port_paths {
             if !found.iter().any(|n| n.port == *p) {
                 if let Some(id) = usb_identity(p) {
@@ -648,7 +667,7 @@ impl HardwareInterface {
         if ports.is_empty() {
             return Vec::new();
         }
-        let found = serial::discover_nodes(ports, None);
+        let found = serial::discover_runtime_nodes(ports, None);
         self.adopt_nodes(state, found)
     }
 
@@ -1047,7 +1066,7 @@ mod lost_port_tests {
 
     fn iface_with_nodes(nodes: Vec<SerialNode>) -> HardwareInterface {
         let n = nodes.len();
-        let mut hw = HardwareInterface::new(&["/dev/ttyTEST".to_string()]);
+        let mut hw = HardwareInterface::new(&["/dev/ttyTEST".to_string()], false);
         hw.lap_stats_supported = vec![true; n];
         hw.last_rssi = vec![0; n];
         hw.last_crossing = vec![false; n];

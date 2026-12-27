@@ -165,7 +165,6 @@ pub fn is_host_uart_port(port: &str) -> bool {
 
 /// is_onboard_uart_port: True if the serial port is an on-board UART by
 /// name (so it does not need to be present).
-#[allow(dead_code)]
 pub fn is_onboard_uart_port(port: &str) -> bool {
     let port = port.trim();
     let resolved = std::fs::canonicalize(port).unwrap_or_else(|_| std::path::PathBuf::from(port));
@@ -868,13 +867,16 @@ pub fn apply_serial_ports_change(
 
     // Python's RHInterface object exists even when no port is configured;
     // create the hardware interface here when the first port is added.
+    // (the S32_BPill flag is read before locking: is_s32_bpill_board takes
+    // the hardware lock itself)
+    let s32_flag = is_s32_bpill_board(state);
     {
         let mut guard = state.hardware.lock().unwrap();
         if guard.is_none() {
             if old_ports == new_ports {
                 return SerialPortsResult::default(); // restart: false
             }
-            *guard = Some(crate::hardware::HardwareInterface::new(&[]));
+            *guard = Some(crate::hardware::HardwareInterface::new(&[], s32_flag));
         }
     }
 

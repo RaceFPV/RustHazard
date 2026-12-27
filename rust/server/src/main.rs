@@ -222,25 +222,34 @@ async fn main() {
     };
 
     // serial ports come from the config file (GENERAL.SERIAL_PORTS)
-    let serial_ports: Vec<String> = std::fs::read_to_string(&config_path)
+    let startup_cfg: serde_json::Value = std::fs::read_to_string(&config_path)
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|cfg| {
-            cfg.get("GENERAL")
-                .and_then(|g| g.get("SERIAL_PORTS"))
-                .and_then(|v| v.as_array())
-                .map(|arr| arr.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect::<Vec<_>>())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let general_cfg = startup_cfg.get("GENERAL");
+    let serial_ports: Vec<String> = general_cfg
+        .and_then(|g| g.get("SERIAL_PORTS"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    // server.py: FORCE_S32_BPILL_FLAG in the config sets the S32_BPill board
+    // flag (Rust has no GPIO board detection), which selects the missing-port
+    // log level in serial_node.discover()
+    let is_s32_bpill = general_cfg
+        .and_then(|g| g.get("FORCE_S32_BPILL_FLAG"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     // single discovery pass: real hardware replaces the mock system
     let hardware_opt = if serial_ports.is_empty() {
         None
     } else {
         tracing::info!("Discovering serial nodes on: {:?}", serial_ports);
-        let mut hw = crate::hardware::HardwareInterface::new(&serial_ports);
+        let mut hw = crate::hardware::HardwareInterface::new(&serial_ports, is_s32_bpill);
         hw.discover(Some(&std::path::Path::new(&data_dir)
             .join(crate::serial::baud_cache_file_name())));
         let found = hw.num_nodes();

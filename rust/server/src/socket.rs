@@ -4841,7 +4841,8 @@ fn select_fwupd_port_impl(state: &SharedState, port: &str) -> Value {
         return json!({"ok": false, "message": msg});
     }
     let probe_port = port.to_string();
-    let found = crate::serial::discover_nodes(std::slice::from_ref(&probe_port), None);
+    // serial_node.discover(..., ports=[port]): a port added at runtime
+    let found = crate::serial::discover_runtime_nodes(std::slice::from_ref(&probe_port), None);
     let found_node = found.into_iter().next(); // dropped below: closes the port
     let (fw_type, version, proctype) = match found_node {
         Some(ref node) => match crate::fwupd::fwupd_type_for_node(node) {
