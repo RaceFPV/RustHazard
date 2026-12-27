@@ -388,8 +388,16 @@ async fn main() {
         });
     }
 
-    // startup LED effect (init_LED_effects wiring)
-    state.led_manager.trigger("startup", &json!({}));
+    // startup LED effect (init_LED_effects wiring; server.py passes the
+    // startup message so the character text scroll effect can show it)
+    state.led_manager.trigger_with_state(
+        &state,
+        "startup",
+        &json!({
+            "color": crate::led::ColorVal::ORANGE,
+            "message": format!("RotorHazard {}", crate::state::RELEASE_VERSION),
+        }),
+    );
     state.vrx_manager.do_startup(&json!({}));
 
     // serial-port hot-plug scan (check_serial_ports_appeared): every 5s

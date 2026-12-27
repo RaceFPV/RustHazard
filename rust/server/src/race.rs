@@ -198,13 +198,24 @@ fn stage_race_with_start(state: &SharedState, assigned_start: Option<f64>, corre
     state.actions_engine.do_actions(state, "raceStage", &json!({}));
     crate::socket::emit_plugin_event(state, "raceStage", &json!({}));
     state.vrx_manager.do_race_stage(&json!({}));
-    // LED staging effect with the staging-tone timing (stagingTrigger args)
-    state.led_manager.trigger(
+    // LED staging effect (RHRace.stage's eventPayload): the character
+    // countdown reads hide_stage_timer and pi_starts_at_s, the staging pulse
+    // reads staging_tones, and the colour effects use ORANGE.
+    state.led_manager.trigger_with_state(
+        state,
         "raceStage",
         &json!({
+            "hide_stage_timer": hide_stage_timer,
             "pi_staging_at_s": stage_time,
-            "pi_starts_at_s": start_time,
+            "server_staging_epoch_ms": epoch_millis_at(stage_time),
             "staging_tones": tones_eff,
+            "pi_starts_at_s": start_time,
+            "server_start_epoch_ms": epoch_millis_at(start_time),
+            "unlimited_time": unlimited_time,
+            "race_time_sec": race_time_sec,
+            "color": crate::led::color(255, 128, 0),
+            "heat_id": heat_id,
+            "race_node_colors": payloads::seat_colors(state),
         }),
     );
 
@@ -225,6 +236,7 @@ fn stage_race_with_start(state: &SharedState, assigned_start: Option<f64>, corre
         for laps in &mut race.node_laps {
             laps.clear();
         }
+        let heat_id = race.current_heat;
         drop(race);
         // clear race history on every node (RHRace race-start tasks:
         // history accumulates only for the current race)
@@ -243,8 +255,12 @@ fn stage_race_with_start(state: &SharedState, assigned_start: Option<f64>, corre
             }
         }
         emit_race_status(&state);
-        state.led_manager.trigger("raceStart", &json!({}));
-        state.led_manager.trigger_idle(RACE_STATUS_RACING);
+        state.led_manager.trigger_with_state(
+            &state,
+            "raceStart",
+            &json!({"heat_id": heat_id, "color": crate::led::ColorVal::GREEN}),
+        );
+        state.led_manager.trigger_idle_with_state(&state, RACE_STATUS_RACING);
         state.vrx_manager.do_race_start(&json!({}));
         state.actions_engine.do_actions(&state, "raceStart", &json!({}));
         crate::socket::emit_plugin_event(&state, "raceStart", &json!({}));
@@ -403,7 +419,6 @@ pub fn register_lap_at(state: &SharedState, node_index: usize, now: f64) {
         payloads::build_current_laps(conn, &race)
     });
     broadcast(&state, "current_laps", laps_payload);
-    state.led_manager.trigger("raceLapRecorded", &json!({"node_index": node_index}));
     state.vrx_manager.do_race_lap_recorded(&json!({"node_index": node_index}));
     // Plugins (RHAPI) read frequency, peak_rssi and the lap object itself
     // from the raceLapRecorded args; Python passes the same shape.
@@ -428,8 +443,11 @@ pub fn register_lap_at(state: &SharedState, node_index: usize, now: f64) {
     });
     let lap_json = match &lap {
         Some(lap) => json!({
+            // Crossing.lap_number is 0-based (first crossing == 0)
+            "lap_number": lap_number.saturating_sub(1),
             "lap_time_stamp": lap.lap_time_stamp,
             "lap_time": lap.lap_time,
+            "lap_time_formatted": db::format_time_to_str(lap.lap_time),
             "lap_time_stamp_ms": lap.lap_time_stamp,
             "source": lap.source,
             "deleted": lap.deleted,
@@ -445,6 +463,19 @@ pub fn register_lap_at(state: &SharedState, node_index: usize, now: f64) {
         "peak_rssi": lap.as_ref().and_then(|l| l.peak_rssi).unwrap_or(0),
         "lap": lap_json,
     });
+    // LED lap effects (RHRace.add_lap): the character handler reads the lap
+    // and the leaderboard from the event args.
+    let mut led_args = args.clone();
+    if let Some(leaderboard) = crate::socket::build_current_leaderboard_for(state)
+        .get("current")
+        .and_then(|c| c.get("leaderboard"))
+        .cloned()
+    {
+        led_args["results"] = leaderboard;
+    }
+    state
+        .led_manager
+        .trigger_with_state(state, "raceLapRecorded", &led_args);
     state.actions_engine.do_actions(state, "raceLapRecorded", &args);
     crate::socket::emit_plugin_event(state, "raceLapRecorded", &args);
 
@@ -518,10 +549,15 @@ pub fn stop_race(state: &SharedState) {
     emit_race_status(state);
     // Python: emit_race_stop -> stop_timer (the page stops its timer display)
     broadcast(state, "stop_timer", serde_json::Value::Null);
+    let heat_id = state.race.lock().unwrap().current_heat;
     match kind {
         StopKind::Racing => {
-            state.led_manager.trigger("raceStop", &json!({}));
-            state.led_manager.trigger_idle(RACE_STATUS_DONE);
+            state.led_manager.trigger_with_state(
+                state,
+                "raceStop",
+                &json!({"heat_id": heat_id, "color": crate::led::ColorVal::RED}),
+            );
+            state.led_manager.trigger_idle_with_state(state, RACE_STATUS_DONE);
             state.vrx_manager.do_race_stop(&json!({}));
             state.actions_engine.do_actions(state, "raceStop", &json!({}));
             crate::socket::emit_plugin_event(state, "raceStop", &json!({}));
@@ -533,8 +569,8 @@ pub fn stop_race(state: &SharedState) {
         }
         StopKind::Staging => {
             // Python triggers LAPS_CLEAR and RACE_ABORT when staging is stopped
-            state.led_manager.trigger("lapsClear", &json!({}));
-            state.led_manager.trigger_idle(RACE_STATUS_READY);
+            state.led_manager.trigger_with_state(state, "lapsClear", &json!({}));
+            state.led_manager.trigger_idle_with_state(state, RACE_STATUS_READY);
             state.vrx_manager.do_laps_clear(&json!({}));
             state.actions_engine.do_actions(state, "lapsClear", &json!({}));
             crate::socket::emit_plugin_event(state, "lapsClear", &json!({}));
@@ -808,8 +844,8 @@ pub fn save_laps(state: &SharedState) -> bool {
         emit_race_status(state);
         // race list broadcast lives in socket.rs to reuse its builder
         crate::socket::broadcast_race_list(state);
-        state.led_manager.trigger("lapsClear", &json!({}));
-        state.led_manager.trigger_idle(RACE_STATUS_READY);
+        state.led_manager.trigger_with_state(state, "lapsClear", &json!({}));
+        state.led_manager.trigger_idle_with_state(state, RACE_STATUS_READY);
         state.vrx_manager.do_laps_clear(&json!({}));
         state.actions_engine.do_actions(state, "lapsClear", &json!({}));
         crate::socket::emit_plugin_event(state, "lapsClear", &json!({}));
@@ -832,8 +868,8 @@ pub fn discard_laps(state: &SharedState) {
         race.race_status = RACE_STATUS_READY;
     }
     emit_race_status(state);
-    state.led_manager.trigger("lapsClear", &json!({}));
-    state.led_manager.trigger_idle(RACE_STATUS_READY);
+    state.led_manager.trigger_with_state(state, "lapsClear", &json!({}));
+    state.led_manager.trigger_idle_with_state(state, RACE_STATUS_READY);
     state.vrx_manager.do_laps_clear(&json!({}));
     state.actions_engine.do_actions(state, "lapsClear", &json!({}));
     crate::socket::emit_plugin_event(state, "lapsClear", &json!({}));

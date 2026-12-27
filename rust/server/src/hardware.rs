@@ -619,7 +619,9 @@ impl HardwareInterface {
         if cross != self.last_crossing[idx] {
             // crossing status changed: LED gate enter/exit events
             let event = if cross { "crossingEnter" } else { "crossingExit" };
-            state.led_manager.trigger(event, &json!({"node_index": idx}));
+            state
+                .led_manager
+                .trigger_with_state(state, event, &json!({"node_index": idx}));
             let args = json!({
                 "node_index": idx,
                 "pilot_id": state.race.lock().unwrap().node_pilots.get(idx).copied().flatten(),
@@ -701,14 +703,18 @@ impl HardwareInterface {
             self.server_crossing_active[idx] = true;
             self.server_crossing_start[idx] = now;
             self.last_crossing[idx] = true;
-            state.led_manager.trigger("crossingEnter", &json!({"node_index": idx}));
+            state
+                .led_manager
+                .trigger_with_state(state, "crossingEnter", &json!({"node_index": idx}));
         } else if was_crossing && peak < exit_at {
             self.server_crossing_active[idx] = false;
             self.last_crossing[idx] = false;
             if racing {
                 race_ops::register_lap_at(state, idx, now);
             }
-            state.led_manager.trigger("crossingExit", &json!({"node_index": idx}));
+            state
+                .led_manager
+                .trigger_with_state(state, "crossingExit", &json!({"node_index": idx}));
         }
 
         let rssi = if self.server_crossing_active[idx] {

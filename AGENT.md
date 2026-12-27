@@ -93,7 +93,7 @@ its own gate before pushing.
 | `actions.rs` | `EventActions.py` + `rh_actions_builtin` | Event actions: speak/message/alert/schedule, %-token substitution |
 | `class_rank.rs` | `rh_class_rank_*` + `rh_points_by_position` | Class ranking methods and race points assignment |
 | `heatgen.rs` | `rh_heatgenerator_*` | Heat generators: FAI brackets (extracted JSON), ladder, balanced fill |
-| `led.rs` | `led_event_manager.py` + `rh_led_handler_strip` | LED strip: effect engine, event wiring, ANSI/LedCtrlr/SPI backends |
+| `led.rs` | `led_event_manager.py` + `rh_led_handler_strip` + `rh_led_handler_character` | LED effects: strip + character (text/scroll/4-seat grid) handlers, event wiring, ANSI/LedCtrlr/SPI backends |
 | `cluster.rs` | `ClusterNodeSet.py` | Multi-timer clustering: primary/secondary sync, splits |
 | `vrx.rs` | `VRxControl.py` | VRx framework (controllers come from plugins) |
 | `pluginrpc.rs` | `RHAPI.py` | RPC endpoint for the Python plugin bridge |
@@ -455,7 +455,7 @@ Without the bridge: no plugins, no problem. The server is pure Rust.
 ## Things that are intentionally NOT ported
 
 - **Climate sensor** (BME280) — dropped per user decision
-- **LED matrix handlers** (bitmap/character/graph) — dropped per user decision
+- **LED matrix handlers** (bitmap/graph) — dropped per user decision (character is ported in led.rs)
 - **cv2_leds** (OpenCV panel emulation) — dev tool only
 - **INA219 battery sensor** — stubbed in `sensor.rs` (dormant, needs hardware)
 - **Python plugin host** — replaced by the out-of-process bridge design

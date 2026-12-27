@@ -545,10 +545,22 @@ fn handle_load_data(socket: &SocketRef, state: &SharedState, data: Data<Value>) 
             "led_effects" => {
                 // rh-ui/run.html does msg.effects.slice(), so this must be an
                 // array even when no plugin has registered effects.
-                let _ = socket.emit("led_effects", &json!({"enabled": true, "effects": []}));
+                // Python emit_led_effects(): every effect with manual != False.
+                let _ = socket.emit(
+                    "led_effects",
+                    &json!({
+                        "enabled": true,
+                        "effects": state.led_manager.manual_effect_list(),
+                    }),
+                );
             }
             "led_effect_setup" => {
-                let _ = socket.emit("led_effect_setup_data", &json!({"enabled": true}));
+                // Python emit_led_effect_setup(): the event/effect wiring
+                // options for the settings page.
+                let _ = socket.emit(
+                    "led_effect_setup_data",
+                    &state.led_manager.effect_setup_payload(),
+                );
             }
             "cluster_status" => {
                 let payload = state
@@ -2295,7 +2307,9 @@ fn register_led_handlers(socket: SocketRef, _state: SharedState) {
                 }
             }
             state.led_manager.set_event_effect("LED_MANUAL", effect);
-            state.led_manager.trigger("LED_MANUAL", &args);
+            state
+                .led_manager
+                .trigger_with_state(&state, "LED_MANUAL", &args);
         },
     );
 
@@ -2312,9 +2326,17 @@ fn register_led_handlers(socket: SocketRef, _state: SharedState) {
             let green = data.0.get("green").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
             let blue = data.0.get("blue").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
             state.led_manager.set_event_effect("LED_MANUAL", "stripColor");
-            state
-                .led_manager
-                .trigger("LED_MANUAL", &json!({"red": red, "green": green, "blue": blue}));
+            // Python on_LED_solid passes stripColor args {color, pattern,
+            // preventIdle}; the old red/green/blue keys never reached showColor.
+            state.led_manager.trigger_with_state(
+                &state,
+                "LED_MANUAL",
+                &json!({
+                    "color": crate::led::color(red as u32, green as u32, blue as u32),
+                    "pattern": Value::Null,
+                    "preventIdle": true,
+                }),
+            );
         },
     );
 
@@ -3571,12 +3593,11 @@ pub fn emit_priority_message(state: &SharedState, message: &str, interrupt: bool
     } else {
         broadcast(state, "resume_speaking_queue", Value::Null);
     }
-    state
-        .led_manager
-        .trigger(
-            if interrupt { "messageInterrupt" } else { "messageStandard" },
-            &json!({"message": message}),
-        );
+    state.led_manager.trigger_with_state(
+        state,
+        if interrupt { "messageInterrupt" } else { "messageStandard" },
+        &json!({"message": message, "interrupt": interrupt, "caller": Value::Null}),
+    );
     state.actions_engine.do_actions(
         state,
         if interrupt { "messageInterrupt" } else { "messageStandard" },

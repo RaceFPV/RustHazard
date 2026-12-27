@@ -1040,7 +1040,7 @@ fn dispatch(state: &SharedState, object: &str, method: &str, args: &Value) -> Rp
         ("led", "activate_effect") => {
             let name = arg_str("effect").ok_or("effect required")?;
             let payload = args.get("args").cloned().unwrap_or(json!({}));
-            state.led_manager.trigger(&name, &payload);
+            state.led_manager.trigger_with_state(state, &name, &payload);
             Ok(json!(true))
         }
         ("led", "effect_set") => {
@@ -1049,7 +1049,9 @@ fn dispatch(state: &SharedState, object: &str, method: &str, args: &Value) -> Rp
             Ok(json!(state.led_manager.set_event_effect(&event, &effect)))
         }
         ("led", "clear") => {
-            state.led_manager.trigger_idle(crate::state::RACE_STATUS_READY);
+            state
+                .led_manager
+                .trigger_idle_with_state(state, crate::state::RACE_STATUS_READY);
             Ok(json!(true))
         }
         ("led", "display_color") => Ok(json!(true)),
