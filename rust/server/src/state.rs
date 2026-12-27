@@ -367,6 +367,9 @@ pub struct AppState {
     pub actions_engine: crate::actions::ActionEngine,
     /// Set when a change requires a server restart (node fw update)
     pub restart_required: std::sync::atomic::AtomicBool,
+    /// Set on a frequency/profile change; the heartbeat recomputes and
+    /// broadcasts `imdtabler_rating` on its next boundary (imdtabler_flag).
+    pub imdtabler_flag: std::sync::atomic::AtomicBool,
     /// Firmware-update flow: selected update port / node board
     /// (server.py FwupdSelection + interface fwupd serial)
     pub fwupd: Mutex<crate::fwupd::FwupdState>,

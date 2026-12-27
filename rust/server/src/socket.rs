@@ -457,6 +457,8 @@ fn handle_load_data(socket: &SocketRef, state: &SharedState, data: Data<Value>) 
             "frequency_data" => {
                 let payload = db::with_db(state, payloads::build_frequency_data);
                 let _ = socket.emit("frequency_data", &payload);
+                // server.py: a frequency_data load marks the IMD rating dirty
+                state.imdtabler_flag.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             "node_data" => {
                 let payload = payloads::build_node_data_live(&state);
@@ -555,6 +557,12 @@ fn handle_load_data(socket: &SocketRef, state: &SharedState, data: Data<Value>) 
                     .map(|c| c.get_cluster_status_info())
                     .unwrap_or(json!({"secondaries": []}));
                 let _ = socket.emit("cluster_status", &payload);
+            }
+            "imdtabler_page" => {
+                // RHUI.emit_imdtabler_page: the table for the current profile,
+                // version string included (computed in-process since cc2ad702)
+                let payload = crate::imdtabler::page_payload(state);
+                let _ = socket.emit("imdtabler_data", &payload);
             }
             "vrx_list" => {
                 let _ = socket.emit("vrx_list", &json!({
@@ -2612,6 +2620,7 @@ fn register_export_import_handlers(socket: SocketRef, _state: SharedState) {
         broadcast(&state, "frequency_set", json!({"node": node, "frequency": freq}));
         let payload = db::with_db(&state, payloads::build_frequency_data);
         broadcast(&state, "frequency_data", payload);
+        state.imdtabler_flag.store(true, std::sync::atomic::Ordering::Relaxed);
     });
 
     socket.on("set_frequency_preset", move |sock: SocketRef, data: Data<Value>, s: State<SharedState>| async move {
@@ -2683,6 +2692,7 @@ fn register_export_import_handlers(socket: SocketRef, _state: SharedState) {
         tracing::info!("Frequency preset applied: {}", preset);
         let payload = db::with_db(&state, payloads::build_frequency_data);
         broadcast(&state, "frequency_data", payload);
+        state.imdtabler_flag.store(true, std::sync::atomic::Ordering::Relaxed);
     });
 
     socket.on("add_profile", move |sock: SocketRef, data: TryData<Value>, s: State<SharedState>| async move {
@@ -2928,35 +2938,26 @@ fn register_export_import_handlers(socket: SocketRef, _state: SharedState) {
         }
     });
 
-    socket.on("imdtabler_update_freqs", move |sock: SocketRef, data: Data<Value>, s: State<SharedState>| async move {
+    socket.on("imdtabler_update_freqs", move |_sock: SocketRef, data: Data<Value>, s: State<SharedState>| async move {
         let state = s.0.clone();
         let data = data.0;
-        let freqs: Vec<u64> = data
+        // server.py imdtabler_update_freqs: split the typed list on commas and
+        // whitespace; imdtabler_freq_args validates each token (non-numeric and
+        // non-positive entries are dropped, the list is capped at 99)
+        let tokens: Vec<String> = data
             .get("freq_list")
             .and_then(|v| v.as_str())
             .map(|s| {
                 s.replace(',', " ")
                     .split_whitespace()
-                    .filter_map(|f| f.parse().ok())
+                    .map(|t| t.to_string())
                     .collect()
             })
             .unwrap_or_default();
-        // IMDTabler: bound the number of frequencies (RHUI.IMDTABLER_MAX_FREQS)
-        let freqs: Vec<u64> = if freqs.len() > 99 {
-            tracing::warn!("IMDTabler: too many frequencies ({}) — truncating to 99", freqs.len());
-            freqs[..99].to_vec()
-        } else {
-            freqs
-        };
-        let payload = crate::imdtabler::run(&state.data_dir, &freqs);
-        // Python: emit_imdtabler_rating -> {imd_rating}
-        let rating = payload
-            .get("imd_rating")
-            .cloned()
-            .or_else(|| payload.get("rating").cloned())
-            .unwrap_or(Value::Null);
-        broadcast(&state, "imdtabler_rating", json!({"imd_rating": rating}));
-        let _ = sock.emit("imdtabler_data", &payload);
+        let args = crate::imdtabler::args_from_tokens(&tokens);
+        // RHUI.emit_imdtabler_data(fs_list, nobroadcast=True): no version_str
+        let payload = crate::imdtabler::data_payload(&args, None);
+        broadcast(&state, "imdtabler_data", payload);
     });
 
     socket.on("generate_heats_v2", move |sock: SocketRef, data: Data<Value>, s: State<SharedState>| async move {
@@ -4093,6 +4094,7 @@ fn handle_set_profile(state: &SharedState, profile_val: i64) -> bool {
     broadcast(state, "enter_and_exit_at_levels", levels);
     let freq_payload = db::with_db(state, payloads::build_frequency_data);
     broadcast(state, "frequency_data", freq_payload);
+    state.imdtabler_flag.store(true, std::sync::atomic::Ordering::Relaxed);
     if let Some(cluster) = state.cluster.get() {
         cluster.resend_frequencies();
     }

@@ -2031,7 +2031,6 @@ pub mod test_support {
 mod tests {
     use super::test_support::*;
     use super::*;
-    use std::io::Write as _;
 
     fn zip_of(files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut cursor = std::io::Cursor::new(Vec::new());

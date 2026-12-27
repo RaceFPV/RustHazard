@@ -311,6 +311,7 @@ async fn main() {
         cluster: std::sync::OnceLock::new(),
         actions_engine: crate::actions::ActionEngine::new(),
         restart_required: std::sync::atomic::AtomicBool::new(false),
+        imdtabler_flag: std::sync::atomic::AtomicBool::new(false),
         fwupd: std::sync::Mutex::new(crate::fwupd::FwupdState::default()),
         bg_paused: std::sync::atomic::AtomicBool::new(false),
         cluster_joined: std::sync::atomic::AtomicBool::new(false),
@@ -538,6 +539,24 @@ async fn main() {
                 // periodic environmental-data and cluster-status broadcasts
                 // (heartbeat_thread_function in server.py)
                 hb_tick += 1;
+
+                // update the displayed IMD rating after a frequency/profile
+                // change (heartbeat_thread_function.imdtabler_flag): the flag
+                // is cleared once the rating has been broadcast
+                if hb_state
+                    .imdtabler_flag
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    && hb_tick % 8 == 0
+                {
+                    hb_state
+                        .imdtabler_flag
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    socket::broadcast(
+                        &hb_state,
+                        "imdtabler_rating",
+                        crate::imdtabler::rating_payload(&hb_state),
+                    );
+                }
                 if hb_tick % 8 == 0 {
                     socket::broadcast(&hb_state, "environmental_data",
                         crate::sensor::environmental_data());
